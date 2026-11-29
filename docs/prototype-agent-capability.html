@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent 能力管理 · 交互原型</title>
+<style>
+  :root{font:14px/1.55 'Segoe UI','Microsoft YaHei',sans-serif;color:#172535;background:#f5f7fa;--muted:#546377;--line:#dce4ed;--accent:#225fbd;--tint:#e9f1ff;--white:#fff;--green:#087259;--orange:#a33c1b}
+  *{box-sizing:border-box}body{margin:0}h1,h2,h3,p{margin:0}h1{font-size:31px;letter-spacing:-.7px}h2{font-size:17px}h3{font-size:14px}button,select{font:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.54}button:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+  .shell{display:grid;grid-template-columns:182px minmax(0,1fr);min-height:100vh}.rail{background:#152437;color:#eef4ff;padding:26px 15px}.brand{display:flex;gap:9px;align-items:center;font-weight:700;margin:0 5px 32px}.mark{display:grid;place-items:center;width:26px;height:26px;border-radius:8px;background:#abd0ff;color:#152437}.rail-label{color:#abbcd1;margin:0 8px 8px;font-size:12px}.rail-link{padding:9px;border-radius:7px;color:#bac9dd}.rail-link[aria-current]{background:#243e5d;color:#fff;font-weight:600}.rail-link i{font-style:normal;margin-right:7px}
+  main{min-width:0;width:100%;max-width:1420px;margin:auto;padding:32px clamp(17px,3vw,52px) 90px;align-self:start}.heading,.toolbar,.panel-title,.save,.filters,.metric-line{display:flex;align-items:center;justify-content:space-between;gap:12px}.heading{margin-bottom:18px}.subtitle,small,.muted{color:var(--muted)}small{font-size:12px}.badge{border:1px solid var(--line);color:var(--muted);padding:4px 8px;border-radius:5px;white-space:nowrap;font-size:12px}.toolbar{padding:12px 0 15px;border-bottom:1px solid var(--line);margin-bottom:18px;flex-wrap:wrap}.scope{display:flex;flex-wrap:wrap;align-items:center;gap:7px 16px}.scope label{font-weight:600}select{max-width:100%;background:#fff;color:inherit;border:1px solid #bbc9da;border-radius:7px;padding:6px 28px 6px 9px}.save{justify-content:flex-end}.btn{border:1px solid #bbc9da;border-radius:7px;background:#fff;color:inherit;padding:7px 11px}.primary{background:var(--accent);color:white;border-color:var(--accent);font-weight:600}.quiet{font-size:12px;padding:4px 8px}
+  .panel{background:var(--white);border:1px solid var(--line);border-radius:11px;min-width:0}.panel-title{padding:15px 16px 10px}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px}.metric{padding:13px 14px;min-width:0}.metric+.metric{border-left:1px solid var(--line)}.metric strong{display:block;font-size:clamp(17px,2.35vw,26px);letter-spacing:-.6px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.metric strong.money{font-size:clamp(15px,1.75vw,21px);letter-spacing:0}.delta{font-weight:600;font-variant-numeric:tabular-nums}.down{color:var(--green)}.up{color:var(--orange)}.filters{justify-content:flex-start;padding:0 16px;border-bottom:1px solid var(--line);overflow:auto}.tab{background:none;border:0;border-bottom:2px solid transparent;color:var(--muted);padding:9px 3px;white-space:nowrap}.tab[aria-pressed=true]{border-color:var(--accent);color:var(--accent);font-weight:700}.rows{padding:0 16px}.group{margin:13px 0 4px;color:var(--muted);font-size:12px;font-weight:600}.row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:10px;align-items:center;padding:9px 0;border-top:1px solid #e9eef4}.row strong,.row small{display:block;overflow-wrap:anywhere}.row strong{font-size:13px}.token{color:var(--muted);white-space:nowrap;font-size:12px;font-variant-numeric:tabular-nums}.switch{border:0;width:35px;height:20px;border-radius:999px;background:#a4b0bf;padding:0;position:relative}.switch:after{content:'';position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;background:white;transition:transform .15s}.switch[aria-checked=true]{background:var(--accent)}.switch[aria-checked=true]:after{transform:translateX(15px)}.footer-note{padding:10px 16px 13px;color:var(--muted);font-size:12px}
+  .breakdown{padding:0 16px 13px}.metric-line{padding:5px 0;font-variant-numeric:tabular-nums}.metric-line span:last-child{white-space:nowrap}.inset{color:var(--muted);font-size:12px;padding-left:10px}.sum{font-weight:700;border-top:1px solid var(--line);margin-top:4px;padding-top:8px}.budget-note{border-top:1px solid var(--line);padding:12px 0 0;margin-top:9px;font-size:12px;color:var(--muted)}.budget-note p+p{margin-top:5px}.actual{margin-top:17px}.actual .breakdown{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 18px}.actual .budget-note{grid-column:1/-1}
+  @media(max-width:990px){.shell{grid-template-columns:145px minmax(0,1fr)}.rail{padding-inline:9px}}
+  @media(max-width:740px){.shell{display:block}.rail{display:flex;align-items:center;gap:14px;padding:7px 14px}.brand{margin:0}.rail-label,.rail-link:not([aria-current]){display:none}main{padding-top:18px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.metric:nth-child(3){border-left:0}.metric:nth-child(n+3){border-top:1px solid var(--line)}}
+  @media(max-width:430px){h1{font-size:25px}.heading{gap:5px}.heading .badge{align-self:flex-start}.toolbar .save{width:100%}}
+  .catalog-filter{display:flex;flex-wrap:wrap;gap:8px;padding:11px 16px;border-bottom:1px solid var(--line)}
+  .catalog-filter input{flex:1 1 150px;min-width:0;padding:6px 9px;font:inherit;color:inherit;background:#fff;border:1px solid #bbc9da;border-radius:7px}
+  .catalog-filter input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .catalog-filter select{flex:0 1 auto}
+  .group{display:flex;align-items:center;justify-content:space-between;gap:8px}.group span+span{font-weight:400;white-space:nowrap}
+  .row small{margin-top:1px}.empty{padding:17px 0;color:var(--muted);font-size:13px}
+  .composition{padding:2px 16px 11px}.composition-bar{display:flex;height:8px;overflow:hidden;border-radius:8px;background:#edf1f6}
+  .composition-bar>span{flex-basis:0}
+  .part-global{background:#7948d5}.part-project{background:#cf4190}.part-builtin{background:#2867c8}.part-plugin{background:#b6760a}.part-mcp{background:#008c78}
+  .part-sdk{background:#4d49ab}.part-code{background:#ae4350}.part-base{background:#687791}.part-other{background:#d06431}
+  .detail-label{display:flex;align-items:center;gap:5px}.detail-label i{width:8px;height:8px;border-radius:2px;flex:none}
+  .skill-tabs{padding-top:2px;background:#f8faff}.skill-tabs .tab{font-size:12px}
+  .project-note{padding:9px 16px;color:var(--muted);background:#f8faff;font-size:12px;overflow-wrap:anywhere}
+  .demo-tools,.discovery-source{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.demo-tools{justify-content:space-between;margin-top:8px}
+  .discovery-source{justify-content:space-between;padding:10px 16px 0}.discovery-row{grid-template-columns:minmax(0,1fr) auto}.discovery-row small{overflow-wrap:anywhere}
+  .dashboard{min-height:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .pane{min-height:0;display:flex;flex-direction:column;overflow:hidden}.pane>.panel-title{padding:9px 14px 7px}.pane>.panel-title h2{font-size:16px}
+  .pane>:not(.pane-scroll){flex-shrink:0}
+  .pane-scroll{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}.pane-scroll:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+  .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;margin:0;padding:0 8px 7px}.metrics>.metric{border:1px solid var(--line);border-radius:6px;background:#f8fafc;text-align:center}
+  .metric strong{font-size:clamp(17px,2vw,23px)}.metric strong.money{font-size:clamp(14px,1.6vw,19px)}
+  .pricing-label{color:var(--muted);font-size:10px;text-align:right;line-height:1.15}.pricing-label span{white-space:nowrap}.title-label{flex-shrink:0}
+  .injection-overview{display:flex;flex-direction:column}
+  .stats-detail{flex:1;display:grid;grid-template-columns:minmax(0,0.9fr) minmax(0,1.1fr);grid-template-rows:repeat(5,1fr);grid-auto-flow:column;column-gap:8px}
+  .stats-detail>div{display:contents}.stats-detail>div:first-child>.metric-line{grid-column:1}.stats-detail>div:last-child>.metric-line{grid-column:2}
+  .catalog-filter{padding:4px 12px;gap:6px}.catalog-filter input,.catalog-filter select{font-size:12px;padding-block:3px}.catalog-filter select{padding-inline:6px 18px}
+  .catalog-head{display:flex;align-items:center;flex-wrap:wrap;gap:1px 8px;border-bottom:1px solid var(--line);padding:0 12px}.catalog-head h2{font-size:14px}.catalog-head small{margin-left:auto;white-space:nowrap}
+  .catalog-head .filters{padding:0;border:0;background:none;gap:8px;flex-wrap:wrap;overflow:visible}.catalog-head .tab{padding:5px 1px 4px;font-size:12px}
+  .pane .group{margin:6px 0 2px}.pane .row{padding:4px 0;line-height:1.35}.pane .row small{font-size:11px}.pane .rows{padding:0 12px}
+  .pane .footer-note{padding:4px 12px;border-top:1px solid var(--line)}.pane .discovery-source{padding:4px 12px 0}.pane .discovery-source select{font-size:12px;padding-block:3px}
+  .overview{position:relative}.overview .panel-title{padding:4px 9px 3px}.overview .panel-title h2{font-size:14px}.overview .quiet{padding:2px 5px;font-size:11px}.title-label{display:flex;align-items:center;gap:5px}
+  .hint-button{display:grid;place-items:center;width:16px;height:16px;padding:0;border:0;border-radius:50%;background:#e8edf3;color:#546377;font:700 11px/1 'Segoe UI',sans-serif;cursor:help}
+  .hint-text{visibility:hidden;position:absolute;top:24px;inset-inline:8px auto;z-index:4;width:max-content;max-width:calc(100% - 16px);border:1px solid #bbc9da;border-radius:7px;background:white;color:#34455b;box-shadow:0 5px 14px #15243727;padding:7px 9px;font-size:12px;font-weight:400;line-height:1.45}
+  .hint:not([data-dismissed]):is(:hover,:focus-within) .hint-text{visibility:visible}
+  .overview .breakdown{padding:0 9px 6px}.stats-detail .metric-line{font-size:11px;line-height:1.2;gap:4px;padding:1px 0}.stats-detail .sum{grid-row:4 / span 2;margin-top:0}
+  .overview .composition{padding:3px 9px 5px}.overview .composition-bar{height:8px}
+  .metric{padding:3px 4px;line-height:1.18}.metric small{display:block;font-size:11px}.metric strong{font-size:clamp(15px,1.7vw,20px)}
+  .fixed-tool{font-size:11px;color:var(--muted);white-space:nowrap}
+  .actual{margin:2px 12px 7px;padding:4px 0 0;border-top:1px solid var(--line);font-size:11px}.actual h3{font-size:12px}.actual-values{display:flex;gap:2px 12px;flex-wrap:wrap}.actual-values span{white-space:nowrap}
+  @media(min-width:1050px){[data-catalog] .row>div{min-width:0;display:flex;align-items:baseline;gap:7px}[data-catalog] .row strong,[data-catalog] .row small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}[data-catalog] .row strong{flex-shrink:0;max-width:75%}}
+  @media(min-width:600px) and (min-height:570px){.shell{height:100dvh;min-height:0;grid-template-rows:minmax(0,1fr)}main{height:100%;display:grid;grid-template-rows:auto auto minmax(0,1fr);padding:8px clamp(10px,2vw,26px);margin:0 auto}.heading{margin-bottom:1px}h1{font-size:22px}.toolbar{padding:3px 0 5px;margin-bottom:6px}.dashboard{gap:8px;grid-template-rows:auto minmax(215px,1fr)}}
+  @media(min-width:600px) and (max-width:740px){.shell{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}.rail{padding:3px 10px;gap:8px;font-size:11px}.rail-link{padding:4px 6px}.mark{width:18px;height:18px;border-radius:5px}.scope{gap:3px 6px}.toolbar{gap:5px}.toolbar :is(label,select,button,small){font-size:11px}.toolbar select{padding:3px 17px 3px 5px}.toolbar button{padding:4px 6px}.save{gap:5px}.catalog-head .filters{gap:5px}.catalog-head .tab{font-size:11px}}
+  @media(min-width:600px) and (max-width:740px) and (min-height:570px){main{grid-template-rows:auto minmax(0,1fr);padding-block:5px}.heading{display:contents}.heading h1{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.heading .badge{position:absolute;top:5px;right:12px;padding:1px 4px;font-size:10px;border-color:#54708e;color:#d5e1f0}}
+  @media(max-width:599px){.dashboard{grid-template-columns:minmax(0,1fr)}main{padding-bottom:22px}.pane .pane-scroll{max-height:46vh}}
+  @media(min-width:600px) and (max-height:569px){main{padding:9px 12px 16px}.pane .pane-scroll{max-height:290px}}
+</style>
+<div class="shell">
+  <aside class="rail" aria-label="DSH 主侧边栏示意">
+    <div class="brand"><span class="mark" aria-hidden="true">D</span> DeepSeek Harness</div>
+    <div class="rail-label">工作台</div>
+    <div class="rail-link"><i aria-hidden="true">＋</i> 新会话</div>
+    <div class="rail-link" aria-current="page"><i aria-hidden="true">◆</i> Agent 能力管理</div>
+    <div class="rail-link"><i aria-hidden="true">⚙</i> 设置</div>
+  </aside>
+  <main id="demo"></main>
+</div>
+<script>
+  const presets = {
+    standard: {name:'标准模式', base:1120, enabled:['read','edit','shell','search','review','browser']},
+    ptc: {name:'PTC 模式', base:1270, enabled:['read','edit','shell','search','browser']},
+    minimal: {name:'极简模式', base:780, enabled:['read','search']},
+    creative: {name:'创造模式', base:984, enabled:['read','edit','browser','prose']},
+    custom: {name:'代码审查 · 自定义', base:1370, enabled:['read','search','review','issues']},
+  };
+  const items = [
+    {id:'read', name:'read_file', type:'tool', source:'DSH 内置', tokens:218, desc:'读取文件内容'},
+    {id:'edit', name:'edit_file', type:'tool', source:'DSH 内置', tokens:463, desc:'修改文件中的指定内容'},
+    {id:'shell', name:'terminal', type:'tool', source:'DSH 内置', tokens:652, desc:'执行终端命令'},
+    {id:'search', name:'search_files', type:'tool', source:'DSH 内置', tokens:187, desc:'按关键词查找工作区文件'},
+    {id:'inspect', name:'inspect_context', type:'tool', source:'插件 · dsh-context', tokens:122, desc:'查看上下文体积和组成'},
+    {id:'code', name:'run_code', type:'tool', source:'DSH 内置', tokens:294, ptcOnly:true, desc:'通过 PTC 调用已绑定的工具'},
+    {id:'review', name:'代码审查', type:'skill', source:'共享 .agents', tokens:116, desc:'检查改动中的缺陷和回归风险'},
+    {id:'prose', name:'技术写作', type:'skill', source:'DSH 用户技能', tokens:94, desc:'组织技术文档和使用说明'},
+    {id:'tests', name:'测试策略', type:'skill', source:'DSH 用户技能', tokens:72, desc:'梳理测试场景和覆盖范围'},
+    {id:'browser', name:'web_search', type:'mcp', source:'Web Search', tokens:304, desc:'搜索公开网页'},
+    {id:'issues', name:'list_issues', type:'mcp', source:'GitHub', tokens:215, desc:'列出仓库的议题'},
+    {id:'files', name:'get_file_contents', type:'mcp', source:'GitHub', tokens:326, desc:'读取远程仓库文件'},
+  ];
+  const toolTabs = {builtin:'内置工具', plugin:'插件工具', mcp:'MCP 工具'};
+  const workspaceName = '示例项目 · checkout-service';
+  const workspaceSource = '工作区 · .agents/skills';
+  const discovery = [
+    {id:'api-contract', name:'API 契约检查', origin:'skills.sh', repo:'demo/api-contract', desc:'检查接口变更、兼容性和错误格式', tokens:143},
+    {id:'release-notes', name:'发布说明', origin:'skills.sh', repo:'demo/release-notes', desc:'从变更清单起草面向用户的发布说明', tokens:105},
+    {id:'query-review', name:'SQL 查询审查', origin:'ClawHub', repo:'demo/query-review', desc:'检查查询的可读性和执行开销', tokens:127},
+    {id:'docs-map', name:'文档索引', origin:'ClawHub', repo:'demo/docs-map', desc:'整理代码库的文档入口', tokens:93},
+  ];
+  const examples = [
+    ['tool', 66, 'tool', ['DSH 内置','插件 · workspace-helper','插件 · document-kit'], ['文件索引','环境检查','文档读取','数据转换']],
+    ['skill', 64, 'skill', ['共享 .agents','DSH 用户技能'], ['接口设计','需求审查','数据校验','发布检查']],
+    ['skill', 18, 'project-skill', [workspaceSource], ['订单流校验','结账接口测试','库存对账','支付回归']],
+    ['mcp', 33, 'mcp', ['GitHub','文档检索','项目管理'], ['查找条目','读取详情','搜索记录','获取清单']],
+  ];
+  for (const [type, count, prefix, sources, labels] of examples) {
+    for (let index = 0; index < count; index++) {
+      const label = labels[index % labels.length];
+      items.push({id:`${prefix}-${index + 1}`, type, source:sources[index % sources.length], workspace:prefix === 'project-skill',
+        name:type === 'skill' ? `${label} ${index + 1}` : `${prefix}_example_${String(index + 1).padStart(2, '0')}`,
+        desc:`${label}（演示条目）`, tokens:64 + index * 29 % 421});
+    }
+  }
+  presets.standard.enabled.push('project-skill-1', 'project-skill-2');
+  let presetId = 'standard';
+  let toolTab = 'builtin';
+  let skillTab = 'global';
+  let workspace = true;
+  let discoverySource = 'all';
+  let installTarget = 'global';
+  let discoveryMessage = '';
+  const filters = {tool:{search:'',status:'all'}, skill:{search:'',status:'all'}};
+  let record = null;
+  const saved = Object.fromEntries(Object.entries(presets).map(([id, preset]) => [id, new Set(preset.enabled)]));
+  const drafts = Object.fromEntries(Object.entries(saved).map(([id, enabled]) => [id, new Set(enabled)]));
+  const root = document.getElementById('demo');
+  const n = value => value.toLocaleString('zh-CN');
+  const signed = value => (value > 0 ? '+' : '') + n(value);
+  function cost(tokens) {
+    if (!tokens) return '¥0.00';
+    const base = Math.abs(tokens) * 1500 / 1000000;
+    return `${tokens < 0 ? '−' : '+'}¥${(base * 4.5).toFixed(2)}–${(base * 9).toFixed(2)}`;
+  }
+  function isEnabled(preset, enabled, item) {
+    if (item.ptcOnly) return preset === 'ptc';
+    return (!item.workspace || workspace) && enabled.has(item.id);
+  }
+  function toolGroup(item) {
+    if (item.type === 'mcp') return 'mcp';
+    return item.source.startsWith('插件') ? 'plugin' : 'builtin';
+  }
+  function measure(id, enabled) {
+    const active = items.filter(item => isEnabled(id, enabled, item));
+    const result = {count:active.length, builtin:0, plugin:0, skill:0, projectSkill:0, mcp:0, sdk:0, code:0, base:presets[id].base, other:52};
+    for (const item of active) {
+      if (item.id === 'code') result.code = item.tokens;
+      else if (id === 'ptc' && item.type !== 'skill') continue;
+      else if (item.type === 'tool') result[toolGroup(item)] += item.tokens;
+      else result[item.type] += item.tokens;
+      if (item.type === 'skill' && item.workspace) result.projectSkill += item.tokens;
+    }
+    if (id === 'ptc') result.sdk = 515 + active.filter(item => item.type !== 'skill' && item.id !== 'code').length * 105;
+    result.capability = result.builtin + result.plugin + result.skill + result.mcp + result.sdk + result.code;
+    result.total = result.capability + result.base + result.other;
+    return result;
+  }
+  function line(label, value, {key, className = ''} = {}) {
+    const swatch = key ? `<i class="part-${key}" aria-hidden="true"></i>` : '';
+    return `<div class="metric-line ${className}"><span class="detail-label">${swatch}${label}</span><span>${n(value)} tok</span></div>`;
+  }
+  function hint(id, label, message) {
+    return `<span class="hint"><button type="button" class="hint-button" aria-label="${label}" aria-describedby="${id}">!</button><span class="hint-text" role="tooltip" id="${id}">${message}</span></span>`;
+  }
+  function composition(parts, total) {
+    const segments = parts.filter(part => part.value > 0).map(part => {
+      const percent = (part.value / total).toLocaleString('zh-CN', {style:'percent', maximumFractionDigits:1});
+      return {...part, caption:`${part.label} ${percent}`};
+    });
+    return `<div class="composition"><div class="composition-bar" role="img" aria-label="占初始注入总量的比例。${segments.map(part => part.caption).join('，')}">
+      ${segments.map(part => `<span class="part-${part.key}" style="flex-grow:${part.value}" title="${part.caption}"></span>`).join('')}</div></div>`;
+  }
+  function budget(result) {
+    const capability = [{key:'global', label:'全局技能', value:result.skill - result.projectSkill}];
+    if (workspace) capability.push({key:'project', label:'工作区技能', value:result.projectSkill});
+    const tools = presetId === 'ptc' ? [
+      {key:'sdk', label:'SDK 声明', value:result.sdk},
+      {key:'code', label:'run_code', value:result.code},
+    ] : [
+      {key:'builtin', label:'内置工具', value:result.builtin},
+      {key:'plugin', label:'插件工具', value:result.plugin},
+      {key:'mcp', label:'MCP 工具', value:result.mcp},
+    ];
+    capability.push(...tools);
+    const automatic = [
+      {key:'base', label:'基础系统提示词', value:result.base},
+      {key:'other', label:'其他自动注入 · 时间', value:result.other},
+    ];
+    const detail = parts => parts.map(part => line(part.label, part.value, part)).join('');
+    return `<section class="panel overview injection-overview" aria-label="首请求注入明细">
+      <div class="panel-title"><div class="title-label"><h2>首请求注入明细 <small>估算${workspace ? '' : ' · 无工作区'}</small></h2>${hint('injection-help', '注入口径说明', `技能按目录条目计量。预算排除用户消息、会话历史和工作区指令。${workspace ? '' : '当前无工作区，预算未包含项目技能。'}${presetId === 'ptc' ? 'PTC 模式下，三类工具的定义合计在 TOOLS_SDK 声明中。' : ''}`)}</div><button class="btn quiet" data-action="simulate" title="使用当前预设的已保存配置">模拟首请求</button></div>
+      ${composition([...capability, ...automatic], result.total)}<div class="breakdown stats-detail">
+      <div>${detail(capability)}</div>
+      <div>${line('Agent 能力小计', result.capability)}${detail(automatic)}
+      ${line('初始注入总量', result.total, {className:'sum'})}</div>
+      </div>${actual()}</section>`;
+  }
+  function renderMetrics(current, previous) {
+    const count = current.count - previous.count;
+    const diff = current.capability - previous.capability;
+    const delta = (value, unit) => `<span class="delta ${value < 0 ? 'down' : value > 0 ? 'up' : ''}">${signed(value)}${unit}</span>`;
+    return `<section class="panel overview" aria-label="整体统计"><div class="panel-title"><div class="title-label"><h2>整体统计</h2>${hint('pricing-help', '月度费用口径说明', '费用按每月 1,500 次请求、未命中缓存的输入费率估算，区间为空闲至高峰。')}</div><p class="pricing-label">计价模型 <span>DeepSeek API / V4 Pro</span> <span>· DSH 默认（演示）</span></p></div>
+      <div class="metrics" aria-live="polite">
+      <div class="metric"><small>已启用能力</small><strong>${n(current.count)} 项</strong><small>${delta(count, ' 项')} 较已保存</small></div>
+      <div class="metric"><small>能力注入 · 单次</small><strong>${n(current.capability)} tok</strong><small>${delta(diff, ' tok')} 较已保存</small></div>
+      <div class="metric"><small>初始注入 · 单次</small><strong>${n(current.total)} tok</strong><small>含 DSH 自动注入</small></div>
+      <div class="metric"><small>月度输入费用变化</small><strong class="money ${diff < 0 ? 'down' : diff > 0 ? 'up' : ''}">${cost(diff)}</strong><small>1,500 次模型请求</small></div>
+    </div></section>`;
+  }
+  function catalogFilter(pane, label) {
+    return `<div class="catalog-filter" aria-label="${label}筛选">
+      <input type="search" data-search="${pane}" aria-label="搜索${label}" placeholder="搜索名称、简介或来源">
+      <select data-status="${pane}" aria-label="按${label}启用状态筛选"><option value="all">全部状态</option><option value="on">已启用</option><option value="off">已关闭</option></select></div>`;
+  }
+  function skillTabs() {
+    return `<div class="filters skill-tabs" aria-label="技能视图">${Object.entries({global:'全局技能', project:'工作区技能', discover:'发现技能'}).map(([key, name]) => `<button class="tab" aria-pressed="${skillTab === key}" data-skill-tab="${key}">${name}</button>`).join('')}</div>`;
+  }
+  function catalogItems(pane) {
+    return items.filter(item => pane === 'skill' ? item.type === 'skill' &&
+      (skillTab === 'project' ? workspace && item.workspace : !item.workspace) :
+      item.type !== 'skill' && (!item.ptcOnly || presetId === 'ptc') && toolGroup(item) === toolTab);
+  }
+  function catalogRows(pane, enabled) {
+    const {search, status} = filters[pane];
+    const query = search.trim().toLowerCase();
+    const matches = catalogItems(pane).filter(item => {
+      const text = `${item.name} ${item.desc} ${item.source}`.toLowerCase();
+      return text.includes(query) && (status === 'all' || isEnabled(presetId, enabled, item) === (status === 'on'));
+    });
+    if (!matches.length) return '<p class="empty" role="status">没有符合条件的项目</p>';
+    return [...new Set(matches.map(item => item.source))].map(source => {
+      const group = matches.filter(item => item.source === source);
+      const rows = group.map(item => {
+        const shared = presetId === 'ptc' && item.type !== 'skill' && item.id !== 'code';
+        const control = item.ptcOnly
+          ? '<span class="fixed-tool" title="DSH 保留的 PTC 模型工具入口，始终启用">始终启用</span>'
+          : `<button class="switch" type="button" role="switch" aria-label="${item.name}" aria-checked="${isEnabled(presetId, enabled, item)}" data-item="${item.id}"></button>`;
+        return `<div class="row"><div><strong title="${item.name}">${item.name}</strong><small title="${item.desc}">${item.desc}</small></div>
+          <span class="token">${shared ? 'SDK 共享' : `≈${n(item.tokens)} tok`}</span>
+          ${control}</div>`;
+      }).join('');
+      return `<div role="group" aria-label="${source}"><div class="group"><span>${source}</span><span>${group.length} 项</span></div>${rows}</div>`;
+    }).join('');
+  }
+  function refreshCatalog(pane) {
+    const rows = root.querySelector(`[data-catalog="${pane}"]`);
+    rows.innerHTML = catalogRows(pane, drafts[presetId]);
+    rows.scrollTop = 0;
+  }
+  function discoveryRows() {
+    const query = root.querySelector('#discover-search')?.value.trim().toLowerCase() ?? '';
+    const results = discovery.filter(item => (discoverySource === 'all' || item.origin === discoverySource) &&
+      `${item.name} ${item.repo} ${item.desc} ${item.origin}`.toLowerCase().includes(query));
+    if (!results.length) return '<p class="empty" role="status">没有符合条件的技能</p>';
+    return results.map(item => {
+      const installed = items.find(entry => entry.id === item.id);
+      const label = installed ? `已导入${installed.workspace ? '工作区' : '全局'}` : '模拟导入';
+      return `<div class="row discovery-row"><div><strong>${item.name}</strong><small>${item.desc}</small><small>${item.origin} · ${item.repo} · 简介约 ${item.tokens} tok</small></div>
+        <button class="btn quiet" data-install="${item.id}" aria-label="${label} ${item.name}" ${installed ? 'disabled' : ''}>${label}</button></div>`;
+    }).join('');
+  }
+  function discoveryPanel() {
+    return `<div class="discovery-source"><small>演示目录 · 导入后可启用</small><select id="install-target" aria-label="导入到"><option value="global">导入到全局</option><option value="project" ${workspace ? '' : 'disabled'}>导入到当前工作区</option></select></div>
+      <div class="catalog-filter"><input type="search" id="discover-search" aria-label="搜索发现技能" placeholder="搜索技能或仓库"><select id="discover-source" aria-label="发现来源"><option value="all">全部市场</option><option>skills.sh</option><option>ClawHub</option></select></div>
+      <div class="rows pane-scroll" data-scroll="skill" id="discover-results" tabindex="0" role="region" aria-label="发现技能结果"></div>${discoveryMessage ? `<p class="footer-note" id="discover-message" role="status">${discoveryMessage}</p>` : ''}`;
+  }
+  function toolTabButtons() {
+    return `<div class="filters skill-tabs" aria-label="工具来源">${Object.entries(toolTabs).map(([key, name]) => `<button class="tab" aria-pressed="${key === toolTab}" data-tool-tab="${key}">${name}</button>`).join('')}</div>`;
+  }
+  function list(pane, enabled) {
+    const label = pane === 'skill' ? '技能' : '工具';
+    const visible = catalogItems(pane);
+    const count = visible.filter(item => isEnabled(presetId, enabled, item)).length;
+    const discovering = pane === 'skill' && skillTab === 'discover';
+    const project = pane === 'skill' && skillTab === 'project';
+    const emptyProject = project && !workspace;
+    return `<section class="panel pane" aria-label="${label}清单">
+      <div class="catalog-head"><h2>${label}</h2>${pane === 'skill' ? skillTabs() : toolTabButtons()}${discovering ? '' : `<small>${count} / ${visible.length} 已启用</small>`}</div>
+      ${discovering ? discoveryPanel() : emptyProject ? '<p class="project-note">当前无工作区。可在上方「预算工作区」选择示例项目。</p>' :
+        `${catalogFilter(pane, label)}<div class="rows pane-scroll" data-scroll="${pane}" data-catalog="${pane}" tabindex="0" role="region" aria-label="${label}列表">${catalogRows(pane, enabled)}</div>`}</section>`;
+  }
+  function actual() {
+    if (!record) return '';
+    const {id, result, scope} = record;
+    return `<section class="actual" aria-label="实际首请求示例" role="status"><h3>首请求注入记录 · 模拟</h3>
+      <p>${presets[id].name} · ${scope} · DeepSeek API / V4 Pro</p>
+      <div class="actual-values"><span>能力 ${n(result.capability)} tok</span><span>基础提示词 ${n(result.base)} tok</span><span>其他 ${n(result.other)} tok</span><span>初始注入约 ${n(result.total)} tok</span><span>服务商输入量 ${n(result.total + 26)} tok</span></div></section>`;
+  }
+  function render(resetPane) {
+    const scrollable = '[data-scroll]';
+    const positions = Object.fromEntries([...root.querySelectorAll(scrollable)].map(node => [node.dataset.scroll, node.scrollTop]));
+    const discoveryQuery = root.querySelector('#discover-search')?.value ?? '';
+    const enabled = drafts[presetId];
+    const previous = saved[presetId];
+    const changed = [...new Set([...enabled, ...previous])].filter(id => enabled.has(id) !== previous.has(id)).length;
+    const current = measure(presetId, enabled);
+    root.innerHTML = `<header class="heading"><h1>Agent 能力管理</h1><span class="badge">原型 · 演示数据</span></header>
+      <section class="toolbar" aria-label="预设配置"><div class="scope"><label for="preset">Agent 预设</label>
+      <select id="preset">${Object.entries(presets).map(([id, preset]) => `<option value="${id}" ${presetId === id ? 'selected' : ''}>${preset.name}</option>`).join('')}</select>
+      <label for="workspace">预算工作区</label><select id="workspace"><option value="demo" ${workspace ? 'selected' : ''}>${workspaceName}</option><option value="none" ${workspace ? '' : 'selected'}>无工作区</option></select></div>
+      <div class="save"><small aria-live="polite">${changed ? `${changed} 项未保存` : '已保存'}</small><button class="btn primary" data-action="save" ${changed ? '' : 'disabled'}>保存预设</button></div></section>
+      <div class="dashboard">${renderMetrics(current, measure(presetId, previous))}${budget(current)}${list('tool', enabled)}${list('skill', enabled)}</div>`;
+    for (const control of root.querySelectorAll('[data-search],[data-status]')) {
+      const {search, status} = control.dataset;
+      control.value = search ? filters[search].search : filters[status].status;
+    }
+    if (root.querySelector('#discover-search')) {
+      root.querySelector('#discover-search').value = discoveryQuery;
+      root.querySelector('#discover-source').value = discoverySource;
+      root.querySelector('#install-target').value = installTarget;
+      root.querySelector('#discover-results').innerHTML = discoveryRows();
+    }
+    for (const node of root.querySelectorAll(scrollable)) {
+      const pane = node.dataset.scroll;
+      node.scrollTop = pane === resetPane ? 0 : positions[pane] ?? 0;
+    }
+  }
+  document.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const {item, toolTab:nextToolTab, skillTab:nextSkillTab, install, action} = button.dataset;
+    if (install) {
+      const candidate = discovery.find(entry => entry.id === install);
+      if (!candidate || items.some(entry => entry.id === install)) return;
+      const project = installTarget === 'project' && workspace;
+      items.unshift({...candidate, type:'skill', source:project ? workspaceSource : 'DSH 用户技能', workspace:project});
+      discoveryMessage = `已导入「${candidate.name}」，可在「${project ? '工作区技能' : '全局技能'}」启用。`;
+      render();
+      root.querySelector('#install-target').focus({preventScroll:true});
+      return;
+    }
+    const pane = button.closest('[data-catalog]')?.dataset.catalog;
+    if (item) {
+      const enabled = drafts[presetId];
+      if (enabled.has(item)) enabled.delete(item);
+      else enabled.add(item);
+    } else if (nextToolTab) toolTab = nextToolTab;
+    else if (nextSkillTab) skillTab = nextSkillTab;
+    else if (action === 'save') saved[presetId] = new Set(drafts[presetId]);
+    else if (action === 'simulate') record = {id:presetId, scope:workspace ? workspaceName : '无工作区', result:measure(presetId, saved[presetId])};
+    else return;
+    const selector = item ? `[data-item="${item}"]` : nextToolTab ? `[data-tool-tab="${nextToolTab}"]` :
+      nextSkillTab ? `[data-skill-tab="${nextSkillTab}"]` : `[data-action="${action}"]`;
+    render(nextToolTab ? 'tool' : nextSkillTab ? 'skill' : undefined);
+    const next = root.querySelector(`${selector}:not(:disabled)`);
+    (next ?? root.querySelector(pane ? `[data-status="${pane}"]` : '#preset')).focus({preventScroll:true});
+  });
+  root.addEventListener('input', event => {
+    if (event.target.id === 'discover-search') {
+      root.querySelector('#discover-results').innerHTML = discoveryRows();
+      return;
+    }
+    const pane = event.target.dataset.search;
+    if (!pane) return;
+    filters[pane].search = event.target.value;
+    refreshCatalog(pane);
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    const tooltip = root.querySelector('.hint:is(:hover,:focus-within):not([data-dismissed])');
+    if (tooltip) tooltip.dataset.dismissed = '';
+  });
+  root.addEventListener('pointerover', event => {
+    const tooltip = event.target.closest('.hint');
+    if (tooltip && !tooltip.contains(event.relatedTarget)) delete tooltip.dataset.dismissed;
+  });
+  root.addEventListener('focusin', event => {
+    if (event.target.matches('.hint-button')) delete event.target.parentElement.dataset.dismissed;
+  });
+  root.addEventListener('change', event => {
+    if (event.target.id === 'discover-source') {
+      discoverySource = event.target.value;
+      root.querySelector('#discover-results').innerHTML = discoveryRows();
+      return;
+    }
+    if (event.target.id === 'install-target') {
+      installTarget = event.target.value;
+      return;
+    }
+    if (event.target.id === 'workspace') {
+      workspace = event.target.value === 'demo';
+      if (!workspace) installTarget = 'global';
+      render();
+      root.querySelector('#workspace').focus();
+      return;
+    }
+    const pane = event.target.dataset.status;
+    if (pane) {
+      filters[pane].status = event.target.value;
+      refreshCatalog(pane);
+      return;
+    }
+    if (event.target.id !== 'preset') return;
+    presetId = event.target.value;
+    render();
+    root.querySelector('#preset').focus();
+  });
+  render();
+</script>
+</html>

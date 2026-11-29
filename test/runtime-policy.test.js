@@ -1,0 +1,98 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { apply } from '../src/index.js'
+import { openPolicyStore } from '../src/policy.js'
+
+async function runtime(t) {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-capability-policy-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  t.after(async () => {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    await rm(home, { recursive: true, force: true })
+  })
+  const handlers = new Map()
+  let route
+  let masked = new Set()
+  const agent = { ctx: { tools: { restrict({ deny }) { masked = new Set(deny); return () => masked.clear() } } } }
+  const other = { ctx: {} }
+  const inherited = [{ name: 'global-tool' }]
+  const own = [{ name: 'local-tool' }]
+  const tools = {
+    view(scope) {
+      // RC5's native mask applies to inherited entries; local registrations are appended afterward.
+      const visible = new Map([...inherited.filter(tool => scope !== agent || !masked.has(tool.name)),
+        ...(scope === agent || scope === other ? own : [])].map(tool => [tool.name, tool]))
+      return { visible, registrations: new Map([...visible].map(([name, definition]) => [name, { definition }])),
+        restrictableNames: new Set(inherited.map(tool => tool.name)) }
+    },
+    definitions(scope) { return [...this.view(scope).visible.values()] },
+    executable(name, scope) { return this.view(scope).registrations.get(name)?.definition },
+  }
+  const skills = { list: async () => [], get: async () => undefined, snapshot: async () => ({ skills: [] }) }
+  const ctx = {
+    tools, skills,
+    agents: { get: () => agent },
+    agentPresets: {
+      composedPreset: () => 'standard',
+      list: async () => [{ id: 'standard' }],
+      acquireScope: async () => ({ key: {}, async [Symbol.asyncDispose]() {} }),
+    },
+    workspaceRegistry: { list: () => [] },
+    connection: { fetch: { register: entry => { route = entry.fetch } } },
+    logger: { warn() {} },
+    on: (event, handler) => handlers.set(event, handler),
+    effect: create => create(),
+  }
+  const file = join(home, 'dsh-capability-manager.json')
+  const store = await openPolicyStore(file)
+  await store.save('standard', { disabledTools: ['global-tool', 'local-tool'] })
+  await apply(ctx)
+  return { agent, other, ctx, home, file, handlers, post: body => route(new Request('http://localhost/plugin', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-capability-manager': '1' },
+    body: JSON.stringify(body),
+  })) }
+}
+
+test('a disabled scoped tool is absent from declarations and execution only in the managed agent', async t => {
+  const { agent, other, ctx, handlers } = await runtime(t)
+  handlers.get('agent/created')({ agent, source: 'startup' })
+  assert.deepEqual(ctx.tools.definitions(agent), [])
+  assert.equal(ctx.tools.executable('local-tool', agent), undefined)
+  assert.equal(ctx.tools.executable('local-tool', other)?.name, 'local-tool')
+})
+
+test('a destination appearing between duplicate detection and publication does not persist an import', async t => {
+  const { ctx, home, file, post } = await runtime(t)
+  const target = join(home, 'skills', 'test-skill')
+  ctx.skills.list = async () => {
+    await mkdir(target, { recursive: true })
+    await writeFile(join(target, 'existing.txt'), 'a concurrently published directory')
+    return []
+  }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ files: [
+    { path: 'SKILL.md', contents: '---\nname: test-skill\ndescription: Test import\n---\n' },
+  ] }))
+  const response = await post({ action: 'import', target: 'global',
+    selection: { source: 'skills.sh', repository: 'owner/repo', path: 'test-skill' } })
+  assert.ok(response.status >= 400)
+  assert.deepEqual((await openPolicyStore(file)).get('standard').importedSkills, [])
+  assert.equal(await readFile(join(target, 'existing.txt'), 'utf8'), 'a concurrently published directory')
+})
+
+test('a failed policy write rolls back the skill directory published by this import', async t => {
+  const { home, file, post } = await runtime(t)
+  await rm(file)
+  await mkdir(file)
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ files: [
+    { path: 'SKILL.md', contents: '---\nname: test-skill\ndescription: Test import\n---\n' },
+  ] }))
+  const response = await post({ action: 'import', target: 'global',
+    selection: { source: 'skills.sh', repository: 'owner/repo', path: 'test-skill' } })
+  assert.ok(response.status >= 400)
+  await assert.rejects(readFile(join(home, 'skills', 'test-skill', 'SKILL.md')), { code: 'ENOENT' })
+})
