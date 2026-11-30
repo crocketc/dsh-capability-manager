@@ -1,7 +1,0 @@
-deepseek harness源码：C:\deepseek-harness-master
-官方插件市场文档：https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/plugin-market.md
-
-开源工具管理插件：https://github.com/pan17/dsh-tool-manager
-开源skill管理插件：https://github.com/MichengAI/dsh-skills-manager
-开关dsh上下文洞察插件:https://github.com/bowenliang123/dsh-context
-费用估算与模型价目表参考 DSH Usage（dsh-stats）：https://github.com/rongyishuaige7/dsh-stats
