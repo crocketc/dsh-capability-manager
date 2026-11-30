@@ -4,3 +4,5 @@ npm-debug.log*
 .DS_Store
 Thumbs.db
 docs/参考轮子清单.txt
+docs/research-monthly-usage.md
+docs/prototype-agent-capability.html
