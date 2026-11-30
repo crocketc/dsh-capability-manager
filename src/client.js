@@ -1,4 +1,4 @@
-window.__ModuleLoader__.load({ id: 'dsh-capability-manager', factory(require) {
+window.__ModuleLoader__.load({ id: '@crocketc/dsh-capability-manager', factory(require) {
 const React = require('react')
 
 /** Browser entry for the Agent Capability Manager panel. */

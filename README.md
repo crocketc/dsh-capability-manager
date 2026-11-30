@@ -7,7 +7,7 @@ DeepSeek Harness Web 插件。按 Agent 预设管理新会话的初始工具与�
 已在 DSH 0.2.2-rc.5 上验证。将下面命令中的 `web` 改为目标 Web profile。
 
 ```powershell
-dsh plugin --profile web add github:crocketc/dsh-capability-manager
+dsh plugin --profile web add @crocketc/dsh-capability-manager
 dsh --profile web
 ```
 

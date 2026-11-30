@@ -1,5 +1,5 @@
 {
-  "name": "dsh-capability-manager",
+  "name": "@crocketc/dsh-capability-manager",
   "version": "0.1.1",
   "description": "Manage Agent capabilities and first-request token budgets in DeepSeek Harness",
   "repository": "git+https://github.com/crocketc/dsh-capability-manager.git",
