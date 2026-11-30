@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
-  "version": 2026101871,
-  "publishedAt": "2026-11-02T08:48:28.158Z",
+  "version": 2026113001,
+  "publishedAt": "2026-11-30T00:00:00.000Z",
   "rules": [
     {
       "id": "openai/gpt-6-astra@2026-09-17",
@@ -662,6 +662,29 @@
       },
       "reasoningIncludedInOutput": true,
       "confidence": "exact"
+    },
+    {
+      "id": "zai/glm-5.3-flash@2026-11-30",
+      "family": "zai",
+      "canonical": "glm-5.3-flash",
+      "aliases": [
+        "glm-5.3-flash",
+        "z-ai/glm-5.3-flash"
+      ],
+      "currency": "USD",
+      "sourceUrl": "https://docs.z.ai/guides/overview/pricing",
+      "retrievedAt": "2026-11-30",
+      "rates": {
+        "cacheRead": 0.03,
+        "uncached": 0.15,
+        "cacheWrite": null,
+        "output": 0.5
+      },
+      "reasoningIncludedInOutput": true,
+      "confidence": "exact",
+      "cacheWritePriceUnknown": true,
+      "cacheStorageUnknown": true,
+      "note": "Official pricing lists cached input storage as limited-time free; storage pricing is not modeled as a per-token cacheWrite rate."
     },
     {
       "id": "zai/glm-5.2@2026-08-18",

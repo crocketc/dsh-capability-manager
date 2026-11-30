@@ -12,7 +12,7 @@ const categories = [
   ['builtin-tools', '内置工具', '#2761c5'],
   ['plugin-tools', '插件工具', '#ad6c0b'],
   ['mcp-tools', 'MCP 工具', '#008577'],
-  ['unknown-tools', '未归因工具', '#767e91'],
+  ['unknown-tools', '其他来源工具', '#767e91'],
   ['tool-prompt', '工具提示', '#755a35'],
   ['ptc-shared', 'PTC 共享声明', '#467da2'],
   ['run-code', 'PTC 固定入口', '#9663a0'],
@@ -53,6 +53,8 @@ function apply(ctx) {
     const [draft, setDraft] = useState(null)
     const [savedPolicy, setSavedPolicy] = useState(null)
     const [busy, setBusy] = useState(false)
+    const [refreshing, setRefreshing] = useState(false)
+    const [refreshStatus, setRefreshStatus] = useState('')
     const [error, setError] = useState('')
     const [notice, setNotice] = useState('')
     const [toolQuery, setToolQuery] = useState('')
@@ -69,6 +71,8 @@ function apply(ctx) {
     const seq = useRef(0)
     const debounce = useRef(null)
     const refreshTimer = useRef(null)
+    const feedbackTimer = useRef(null)
+    const refreshGeneration = useRef(0)
     const searchSeq = useRef(0)
     const sessions = useSessions(state => state)
     const activeSession = Object.values(sessions.byId).find(session => (session.retainedBy?.mainView ?? 0) > 0)?.id
@@ -81,24 +85,45 @@ function apply(ctx) {
       if (!quiet) { clearTimeout(refreshTimer.current); setBusy(true); setError('') }
       try {
         const next = await request('state', { sessionId, ...selection })
-        if (current !== seq.current) return
+        if (current !== seq.current) return undefined
         setData(next)
         if (!selection.draft) {
           setSavedPolicy(next.policy || { disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [] })
           setDraft(next.policy || { disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [] })
         }
+        return true
       } catch (err) {
         if (current === seq.current) setError(err.message || String(err))
+        return current === seq.current ? false : undefined
       } finally { if (current === seq.current && !quiet) setBusy(false) }
     }, [sessionId])
 
     useEffect(() => { load() }, [load])
-    useEffect(() => () => { seq.current++; searchSeq.current++; clearTimeout(debounce.current); clearTimeout(refreshTimer.current) }, [])
+    useEffect(() => () => { seq.current++; searchSeq.current++; refreshGeneration.current++; clearTimeout(debounce.current); clearTimeout(refreshTimer.current); clearTimeout(feedbackTimer.current) }, [])
 
     const refresh = useCallback((selection = {}, value = draft) => {
       clearTimeout(refreshTimer.current)
       refreshTimer.current = setTimeout(() => load({ ...selection, ...(value ? { draft: value } : {}) }, true), 180)
     }, [draft, load])
+
+    async function refreshInventory() {
+      if (!data || refreshing || busy) return
+      clearTimeout(refreshTimer.current)
+      clearTimeout(feedbackTimer.current)
+      const generation = ++refreshGeneration.current
+      setRefreshing(true)
+      setRefreshStatus('正在刷新能力清单…')
+      setError('')
+      const succeeded = await load({ presetId: data.presetId, workspaceId: data.workspaceId, ...(draft ? { draft } : {}) }, true)
+      if (generation !== refreshGeneration.current) return
+      setRefreshing(false)
+      if (succeeded === undefined) {
+        setRefreshStatus('')
+        return
+      }
+      setRefreshStatus(succeeded ? '能力清单已刷新' : '刷新失败')
+      feedbackTimer.current = setTimeout(() => setRefreshStatus(''), 1800)
+    }
 
     const changed = JSON.stringify(draft) !== JSON.stringify(savedPolicy || {})
     const toggle = (kind, item) => {
@@ -168,21 +193,48 @@ function apply(ctx) {
     const visibleBudget = showActual && data.actual ? data.actual.budget : data.budget
     const breakdown = budgetRows(visibleBudget)
     const n = value => Number(value || 0).toLocaleString('zh-CN')
-    const labelGroup = value => ({ builtin: '内置工具', plugin: '插件工具', mcp: 'MCP 工具', unknown: '未归因', global: '全局技能', workspace: '工作区技能' })[value] || value || '其他'
+    const labelGroup = value => ({ builtin: '内置工具', plugin: '插件工具', mcp: 'MCP 工具', unknown: '其他来源', global: '全局技能', workspace: '工作区技能' })[value] || value || '其他'
     const delta = value => `${value > 0 ? '+' : ''}${n(value)}`
-    const fee = value => new Intl.NumberFormat('zh-CN', { style: 'currency', currency: data.pricing.currency, maximumFractionDigits: 4, signDisplay: 'exceptZero' }).format(value)
+    const fee = value => new Intl.NumberFormat('zh-CN', { style: 'decimal', minimumFractionDigits: 2, maximumFractionDigits: 4, signDisplay: 'exceptZero' }).format(value)
     const fees = data.pricing?.minimum == null ? data.pricing?.status || '暂无适用费率'
-      : data.pricing.minimum === data.pricing.maximum ? fee(data.pricing.minimum) : `${fee(data.pricing.minimum)} ～ ${fee(data.pricing.maximum)}`
-    const heading = h('header', { className: 'dcm-head' }, h('h1', null, 'Agent 能力管理'),
-      h('div', { className: 'dcm-controls' },
-        h('label', null, 'Agent 预设', h('select', { value: data.presetId || '', onChange: e => load({ presetId: e.target.value, workspaceId: data.workspaceId }) }, ...(data.presets || []).map(p => h('option', { key: p.id, value: p.id, disabled: p.available === false }, `${p.name}${p.available === false ? `（不可用：${p.reason || '无法加载'}）` : ''}`)))),
-        h('label', null, '预算工作区', h('select', { value: data.workspaceId || '', onChange: e => load({
-          presetId: data.presetId, workspaceId: e.target.value, ...(changed ? { draft } : {}),
-        }) }, h('option', { value: '' }, '无工作区'), ...(data.workspaces || []).map(w => h('option', { key: w.id, value: w.id }, w.name)))),
-        h('button', { className: 'dcm-primary', disabled: !changed || busy, onClick: save }, busy ? '处理中…' : '保存预设')))
+      : h('span', { className: 'dcm-fees' },
+        data.pricing.minimum === data.pricing.maximum ? fee(data.pricing.minimum) : `${fee(data.pricing.minimum)} ～ ${fee(data.pricing.maximum)}`,
+        h('small', { className: 'dcm-currency-code' }, data.pricing.currency))
+    const heading = h(React.Fragment, null,
+      h('header', { className: 'dcm-head' },
+        h('h1', null, 'Agent 能力管理'),
+        h('div', { className: 'dcm-controls' },
+          h('label', null, 'Agent 预设',
+            h('select', {
+              value: data.presetId || '',
+              onChange: e => load({ presetId: e.target.value, workspaceId: data.workspaceId }),
+            }, ...(data.presets || []).map(p => h('option', {
+              key: p.id, value: p.id, disabled: p.available === false,
+            }, `${p.name}${p.available === false ? `（不可用：${p.reason || '无法加载'}）` : ''}`)))),
+          h('label', null, '预算工作区',
+            h('select', {
+              value: data.workspaceId || '',
+              onChange: e => load({ presetId: data.presetId, workspaceId: e.target.value, ...(changed ? { draft } : {}) }),
+            }, h('option', { value: '' }, '无工作区'), ...(data.workspaces || []).map(w => h('option', { key: w.id, value: w.id }, w.name)))))),
+      h('div', { className: 'dcm-actions' },
+        refreshStatus && h('small', { className: 'dcm-action-status', 'aria-live': 'polite' }, refreshStatus),
+        h('button', {
+          type: 'button', className: `dcm-refresh ${refreshing ? 'is-refreshing' : ''}`,
+          disabled: refreshing || busy, onClick: refreshInventory,
+          title: '刷新能力清单', 'aria-label': '刷新能力清单',
+        }, h('span', { 'aria-hidden': true }, '↻')),
+        h('button', { className: 'dcm-primary', disabled: !changed || busy || refreshing, onClick: save }, busy ? '处理中…' : '保存预设')))
 
     const displayedActual = showActual && data.actual
     const sessionOptions = sessions.ids.map(id => sessions.byId[id]).filter(row => row && !row.parentId)
+    const detailRows = [
+      ...breakdown.filter(row => !['base-system', 'automatic'].includes(row.key)),
+      { key: 'capability', label: 'Agent 能力小计', tokens: visibleBudget.capability, emphasis: true },
+      ...breakdown.filter(row => ['base-system', 'automatic'].includes(row.key)),
+      { key: 'total', label: '初始注入总量', tokens: visibleBudget.total, emphasis: true, total: true },
+    ]
+    const splitAt = Math.ceil(detailRows.length / 2)
+    const detailFont = `${Math.max(9, 12 - Math.max(0, detailRows.length - 8) * 0.35)}px`
     const summary = h('section', { className: 'dcm-summary' },
       h('article', { className: 'dcm-card' },
         h('div', { className: 'dcm-card-title' },
@@ -193,7 +245,7 @@ function apply(ctx) {
           metric('能力注入 · 单次', `${n(data.budget?.capability)} tok`, `${delta(data.budget.capability - data.savedBudget.capability)} tok 较已保存`),
           metric('初始注入 · 单次', `${n(data.budget?.total)} tok`, '含系统与其他自动注入'),
           metric('月度输入费用变化', fees, '每月 1,500 次模型请求'))),
-      h('article', { className: 'dcm-card' },
+      h('article', { className: 'dcm-card dcm-injection' },
         h('div', { className: 'dcm-card-title' },
           title(displayedActual ? '首请求注入明细 · 实际' : '首请求注入明细 · 估算', '按注入内容估算 token。技能按目录条目计量。预算排除用户消息、会话历史和工作区指令。'),
           sessionOptions.length > 0 && h('select', {
@@ -205,11 +257,8 @@ function apply(ctx) {
           key: row.key, title: `${row.label} ${n(row.tokens)} tok`, style: { background: row.color, flexGrow: row.tokens },
         }))),
         h('div', { className: 'dcm-breakdown' },
-          h('div', { className: 'dcm-breakcolumn' }, ...breakdown.filter(row => !['base-system', 'automatic'].includes(row.key)).map(budgetRow)),
-          h('div', { className: 'dcm-breakcolumn' },
-            budgetRow({ key: 'capability', label: 'Agent 能力小计', tokens: visibleBudget.capability }),
-            ...breakdown.filter(row => ['base-system', 'automatic'].includes(row.key)).map(budgetRow),
-            h('div', { className: 'dcm-breakrow dcm-total' }, h('strong', null, '初始注入总量'), h('strong', null, `${n(visibleBudget.total)} tok`)))),
+          detailColumn(detailRows.slice(0, splitAt)),
+          detailColumn(detailRows.slice(splitAt))),
         displayedActual && h('small', { className: 'dcm-caption' }, [
           data.actual.presetId && (data.presets.find(row => row.id === data.actual.presetId)?.name ?? data.actual.presetId),
           data.workspaces.find(row => row.id === data.actual.workspaceId)?.name,
@@ -240,9 +289,13 @@ function apply(ctx) {
       return h('h2', null, label, h('button', { type: 'button', className: 'dcm-help', title: help, 'aria-label': help }, '!'))
     }
     function budgetRow(row) {
-      return h('div', { className: 'dcm-breakrow', key: row.key },
+      return h('div', { className: `dcm-breakrow ${row.emphasis ? 'dcm-emphasis' : ''} ${row.total ? 'dcm-total' : ''}`, key: row.key },
         h('span', null, row.color && h('i', { style: { background: row.color } }), row.label),
         h('strong', null, `${n(row.tokens)} tok`))
+    }
+    function detailColumn(rows) {
+      return h('div', { className: 'dcm-breakcolumn', style: { '--row-count': rows.length, '--detail-font': detailFont } },
+        ...rows.map(budgetRow))
     }
     function tabs(options, selected, setSelected) {
       return h('div', { className: 'dcm-tabs' }, ...options.map(([key, label]) => h('button', {
@@ -255,101 +308,97 @@ function apply(ctx) {
     }
     function empty(text) { return h('p', { className: 'dcm-empty', role: 'status' }, text) }
     function itemRow(row, kind) {
-      return h('div', { className: 'dcm-row', key: `${kind}:${row.name}` }, h('div', { className: 'dcm-row-info' }, h('strong', { title: row.name }, row.name), h('small', { title: row.description || '' }, row.description || '无说明'), h('small', null, `${labelGroup(row.group)} · ${row.source || '来源未说明'}`)), h('span', { className: 'dcm-tokens' }, `≈${n(row.tokens)} tok`), row.fixed ? h('span', { className: 'dcm-fixed' }, '始终启用') : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy, title: row.reason, onClick: () => toggle(kind, row) }, h('span')))
+      return h('div', { className: 'dcm-row', key: `${kind}:${row.name}` },
+        h('div', { className: 'dcm-row-info' },
+          h('div', { className: 'dcm-row-title' }, h('strong', { title: row.name }, row.name), row.source ? h('small', { className: 'dcm-source', title: row.source }, row.source) : null),
+          h('small', { title: row.description || '' }, row.description || '无说明')),
+        h('span', { className: 'dcm-tokens' }, `≈${n(row.tokens)} tok`),
+        row.fixed ? h('span', { className: 'dcm-fixed' }, '始终启用') : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy, title: row.reason, onClick: () => toggle(kind, row) }, h('span')))
     }
   }
 
   function Style() {
-    return h('style', null, `.dcm{--ink:#17243a;--muted:#68768a;--line:#dce3ed;--accent:#2867c8;color:var(--ink);font:14px/1.45 Inter,"Segoe UI",sans-serif;padding:22px 26px 32px;min-height:100%;box-sizing:border-box;background:#f3f6fa}
+    return h('style', null, `.dcm{--ink:#17243a;--muted:#68768a;--line:#dce3ed;--accent:#2867c8;color:var(--ink);font:14px/1.4 Inter,"Segoe UI",sans-serif;height:100%;min-height:0;padding:14px 16px;display:flex;flex-direction:column;overflow:auto;container-type:inline-size;background:#f3f6fa}
 .dcm *{box-sizing:border-box}
-.dcm-head{display:flex;align-items:flex-end;justify-content:space-between;gap:18px;margin-bottom:14px}
-.dcm h1{font-size:26px;margin:0 0 3px}
-.dcm h2{font-size:16px;margin:0}
-.dcm-muted,.dcm-caption{color:var(--muted);font-size:12px;margin:3px 0 0}
-.dcm-controls{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap}
-.dcm-controls label{display:grid;gap:4px;font-size:11px;color:var(--muted)}
-.dcm select,.dcm input{min-width:140px;border:1px solid #bbc9da;border-radius:7px;padding:7px 9px;background:white;color:var(--ink);font:inherit}
+.dcm-head{display:flex;align-items:center;justify-content:space-between;gap:30px;margin-bottom:3px}
+.dcm h1{font-size:20px;margin:0;white-space:nowrap}
+.dcm h2{font-size:15px;margin:0}
+.dcm-muted{color:var(--muted);font-size:11px;margin:4px 0 0}
+.dcm-controls{display:flex;align-items:flex-end;justify-content:flex-end;gap:10px;flex-wrap:wrap}
+.dcm-controls label{display:grid;gap:3px;font-size:10px;color:var(--muted)}
+.dcm select,.dcm input{min-width:125px;border:1px solid #bbc9da;border-radius:7px;padding:6px 8px;background:white;color:var(--ink);font:inherit}
 .dcm button{font:inherit;cursor:pointer}
-.dcm-primary,.dcm-button{border:1px solid #c7d2e1;border-radius:7px;padding:7px 12px;background:#fff;color:#24344b}
+.dcm-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-height:34px;margin-bottom:9px}
+.dcm-action-status{margin-right:auto;color:var(--muted);font-size:11px}
+.dcm-primary,.dcm-button{border:1px solid #c7d2e1;border-radius:7px;padding:6px 11px;background:#fff;color:#24344b}
 .dcm-primary{background:#2867c8;border-color:#2867c8;color:white;font-weight:600}
 .dcm button:disabled{opacity:.48;cursor:not-allowed}
-.dcm-dashboard{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:minmax(245px,34vh) minmax(330px,1fr);gap:12px;min-height:620px}
-.dcm-summary{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:minmax(0,1fr) auto;gap:10px;min-height:0}
+.dcm-refresh{width:30px;height:30px;display:grid;place-items:center;border:1px solid #c7d2e1;border-radius:7px;background:white;color:#24344b;font-size:19px;line-height:1}
+.dcm-refresh.is-refreshing span{animation:dcm-spin .8s linear infinite}
+@keyframes dcm-spin{to{transform:rotate(360deg)}}
+.dcm-dashboard{flex:1;min-height:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:auto minmax(170px,1fr);gap:8px}
+.dcm-summary{grid-column:1/-1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;min-height:0;align-items:stretch}
 .dcm-card{background:#fff;border:1px solid var(--line);border-radius:11px;box-shadow:0 2px 8px #24395408;min-width:0}
-.dcm-summary>.dcm-card{padding:12px 15px;overflow:auto}
-.dcm-card-title,.dcm-listhead{display:flex;align-items:center;justify-content:space-between;gap:10px}
-.dcm-card-title>span,.dcm-listhead>span{font-size:11px;color:var(--muted)}
-.dcm-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:12px 0 7px}
-.dcm-metric{padding:10px 8px;border:1px solid var(--line);border-radius:8px;background:#f8fafc;min-width:0}
-.dcm-metric small{display:block;color:var(--muted);font-size:11px}
-.dcm-metric strong{display:block;font-size:clamp(15px,1.7vw,22px);margin-top:3px;overflow-wrap:anywhere}
-.dcm-breakdown{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 14px;margin:10px 0}
-.dcm-breakrow{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid #edf0f5;padding:3px 0;font-size:12px}
-.dcm-breakrow strong{white-space:nowrap}
-.dcm-actual{grid-column:1/-1;display:flex;gap:15px;flex-wrap:wrap;padding:7px 12px;border:1px solid #cddbeb;border-radius:8px;background:#f8fbff;font-size:12px}
-.dcm-list{display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.dcm-listhead{padding:10px 13px;border-bottom:1px solid var(--line)}
-.dcm-filter{display:flex;gap:7px;padding:8px 12px;border-bottom:1px solid var(--line)}
-.dcm-filter input{flex:1;min-width:0;padding:6px 8px;font-size:12px}
-.dcm-filter select{min-width:95px;padding:6px;font-size:12px}
-.dcm-scroll{flex:1;min-height:0;overflow:auto;padding:4px 12px 10px;overscroll-behavior:contain}
-.dcm-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:10px;padding:8px 2px;border-bottom:1px solid #edf0f5}
-.dcm-row-info{min-width:0;display:flex;flex-direction:column}
-.dcm-row-info strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
-.dcm-row-info small{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
-.dcm-tokens,.dcm-fixed{font-size:11px;color:var(--muted);white-space:nowrap}
-.dcm-switch{width:38px;height:22px;border:0;border-radius:12px;padding:2px;background:#cbd3df;transition:background .15s}
-.dcm-switch span{display:block;width:18px;height:18px;border-radius:50%;background:white;box-shadow:0 1px 3px #0003;transition:transform .15s}
-.dcm-switch.on{background:#2867c8}
-.dcm-switch.on span{transform:translateX(16px)}
-.dcm-tabs{display:flex;gap:14px;padding:5px 12px;border-bottom:1px solid var(--line);overflow:auto;flex:none}
-.dcm-tabs button{border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);padding:5px 1px;white-space:nowrap;font-size:12px}
-.dcm-tabs button.active{color:var(--accent);border-color:var(--accent);font-weight:600}
-.dcm-discover{display:flex;flex:1;min-height:0;flex-direction:column}
-.dcm-target{display:flex;align-items:center;gap:8px;padding:5px 12px;color:var(--muted);font-size:12px}
-.dcm-target select{padding:4px;min-width:0}
-.dcm-empty{padding:16px 4px;color:var(--muted);font-size:12px}
-.dcm-error,.dcm-notice{padding:8px 11px;margin:0 0 10px;border-radius:7px;font-size:12px}
-.dcm-error{color:#9c2f26;background:#fff0ee;border:1px solid #f0c4bf}
-.dcm-notice{color:#24623c;background:#effaf2;border:1px solid #c7e7ce}
-@media(max-width:850px){.dcm{padding:16px}
-.dcm-head{align-items:flex-start;flex-direction:column}
-.dcm-dashboard{display:flex;flex-direction:column;min-height:0}
-.dcm-summary{grid-template-columns:1fr;grid-template-rows:auto}
-.dcm-summary>.dcm-card{min-height:190px}
-.dcm-list{min-height:270px}
-.dcm-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.dcm{height:100%;min-height:0;padding:14px 16px;display:flex;flex-direction:column;overflow:auto;container-type:inline-size}
-.dcm-head{align-items:center;margin-bottom:9px;gap:8px}
-.dcm h1{font-size:20px;margin:0;white-space:nowrap}
-.dcm-dashboard{flex:1;min-height:0;grid-template-rows:auto minmax(170px,1fr);gap:8px}
-.dcm-summary{grid-template-rows:auto;gap:8px}
-.dcm-summary>.dcm-card{padding:9px 11px;overflow:visible;min-height:0}
-.dcm-card-title{min-height:24px;justify-content:flex-start;flex-wrap:wrap;gap:5px}
-.dcm-card-title h2{margin-right:auto}
-.dcm-card-title select,.dcm-card-title .dcm-button{font-size:11px;padding:2px 5px;min-width:0;max-width:110px}
-.dcm-help{margin-left:5px;border:0;border-radius:50%;height:15px;width:15px;padding:0;background:#e7edf4;color:#58697e;font-size:10px!important}
-.dcm-metrics{grid-template-columns:repeat(2,minmax(0,1fr));margin:5px 0 0;gap:5px}
-.dcm-metric{min-width:0;padding:4px 7px;background:#fcfdff}
-.dcm-metric strong{font-size:17px;line-height:1.16;margin:1px 0}
-.dcm-bar{display:flex;height:7px;border-radius:7px;overflow:hidden;background:#e9eef5;margin:5px 0}
+.dcm-summary>.dcm-card{padding:9px 11px;min-height:0;overflow:hidden}
+.dcm-card-title,.dcm-listhead{display:flex;align-items:center;justify-content:space-between;gap:7px;min-width:0}
+.dcm-card-title h2{margin-right:auto;white-space:nowrap}
+.dcm-card-title>span,.dcm-listhead>span{font-size:10px;color:var(--muted)}
+.dcm-card-title select,.dcm-card-title .dcm-button{font-size:10px;padding:3px 5px;min-width:0;max-width:110px}
+.dcm-help{margin-left:4px;border:0;border-radius:50%;height:15px;width:15px;padding:0;background:#e7edf4;color:#58697e;font-size:10px!important}
+.dcm-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin:7px 0 0}
+.dcm-metric{padding:6px 7px;border:1px solid var(--line);border-radius:8px;background:#f8fafc;min-width:0}
+.dcm-metric small{display:block;color:var(--muted);font-size:10px;line-height:1.3}
+.dcm-metric strong{display:block;font-size:clamp(14px,1.35vw,19px);line-height:1.2;margin:3px 0;overflow-wrap:anywhere}
+.dcm-fees{white-space:nowrap;font-size:.9em}
+.dcm-currency-code{font-size:.68em;color:var(--muted);font-weight:500;margin-left:4px}
+.dcm-injection{display:flex;flex-direction:column;min-height:0;contain:size}
+.dcm-injection .dcm-bar{flex:none}
+.dcm-injection .dcm-breakdown{flex:1;min-height:0}
+.dcm-bar{display:flex;height:6px;flex:none;border-radius:7px;overflow:hidden;background:#e9eef5;margin:6px 0}
 .dcm-bar i{flex-basis:0}
-.dcm-breakdown{margin:0;gap:9px}
-.dcm-breakcolumn{display:grid;grid-auto-rows:minmax(18px,auto);align-content:start}
-.dcm-breakrow{border:0;align-items:center;padding:0;gap:4px}
-.dcm-breakrow span{display:flex;gap:4px;align-items:center}
+.dcm-breakdown{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 12px;margin:0}
+.dcm-breakcolumn{display:grid;grid-template-rows:repeat(var(--row-count),minmax(0,1fr));min-width:0;min-height:0;overflow:hidden}
+.dcm-breakrow{display:flex;align-items:center;justify-content:space-between;gap:4px;min-width:0;overflow:hidden;border-bottom:1px solid #edf0f5;padding:0;font-size:var(--detail-font,11px);line-height:1.2}
+.dcm-breakrow>span{display:flex;align-items:center;gap:4px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dcm-breakrow i{display:block;flex:none;width:7px;height:7px;border-radius:2px}
-.dcm-total{grid-row:span 2;border-top:1px solid var(--line);margin-top:2px}
-.dcm-listhead{padding:0 8px;justify-content:flex-start;gap:7px;flex-wrap:wrap}
+.dcm-breakrow strong{flex:none;white-space:nowrap;font-size:inherit}
+.dcm-emphasis{font-weight:700;border-top:1px solid var(--line)}
+.dcm-total{border-top:1px solid var(--line);border-bottom:0}
+.dcm-caption{display:block;flex:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:9px;margin-top:3px}
+.dcm-list{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.dcm-listhead{padding:7px 9px 0;justify-content:flex-start;flex-wrap:wrap}
 .dcm-listhead>span{margin-left:auto;white-space:nowrap}
 .dcm-listhead .dcm-tabs{padding:0;gap:8px;border:0}
-.dcm-filter{padding:4px 8px}
-.dcm-row{padding:5px 2px}
-@media(max-height:580px){.dcm-dashboard{flex:none;min-height:470px}}
-@container (max-width:640px){.dcm-dashboard{display:flex;flex-direction:column}.dcm-summary{grid-template-columns:1fr}.dcm-list{height:45vh;min-height:270px;flex:none}}
+.dcm-filter{display:flex;gap:7px;padding:5px 8px;border-bottom:1px solid var(--line)}
+.dcm-filter input{flex:1;min-width:0;padding:5px 7px;font-size:11px}
+.dcm-filter select{min-width:90px;padding:5px;font-size:11px}
+.dcm-scroll{flex:1;min-height:0;overflow:auto;padding:3px 9px 8px;overscroll-behavior:contain}
+.dcm-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:9px;padding:6px 2px;border-bottom:1px solid #edf0f5}
+.dcm-row-info{min-width:0;display:flex;flex-direction:column}
+.dcm-row-title{display:flex;align-items:baseline;gap:6px;min-width:0}
+.dcm-row-info strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.dcm-row-title strong{flex:0 1 auto}
+.dcm-row-info small{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}
+.dcm-row-info .dcm-source{flex:none;max-width:38%;font-size:9px;color:#718096}
+.dcm-tokens,.dcm-fixed{font-size:10px;color:var(--muted);white-space:nowrap}
+.dcm-switch{width:36px;height:21px;border:0;border-radius:12px;padding:2px;background:#cbd3df;transition:background .15s}
+.dcm-switch span{display:block;width:17px;height:17px;border-radius:50%;background:white;box-shadow:0 1px 3px #0003;transition:transform .15s}
+.dcm-switch.on{background:#2867c8}
+.dcm-switch.on span{transform:translateX(15px)}
+.dcm-tabs{display:flex;gap:12px;padding:4px 9px;border-bottom:1px solid var(--line);overflow:auto;flex:none}
+.dcm-tabs button{border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);padding:4px 1px;white-space:nowrap;font-size:11px}
+.dcm-tabs button.active{color:var(--accent);border-color:var(--accent);font-weight:600}
+.dcm-discover{display:flex;flex:1;min-height:0;flex-direction:column}
+.dcm-target{display:flex;align-items:center;gap:8px;padding:5px 9px;color:var(--muted);font-size:11px}
+.dcm-target select{padding:4px;min-width:0}
+.dcm-empty{padding:16px 4px;color:var(--muted);font-size:11px}
+.dcm-error,.dcm-notice{padding:7px 10px;margin:0 0 8px;border-radius:7px;font-size:11px}
+.dcm-error{color:#9c2f26;background:#fff0ee;border:1px solid #f0c4bf}
+.dcm-notice{color:#24623c;background:#effaf2;border:1px solid #c7e7ce}
+@media(max-width:850px){.dcm{padding:12px}.dcm-head{align-items:flex-start;flex-direction:column;gap:7px}.dcm-controls{justify-content:flex-start}.dcm-dashboard{display:flex;flex-direction:column;min-height:0}.dcm-summary{grid-template-columns:1fr}.dcm-summary>.dcm-card{min-height:120px}.dcm-injection{min-height:175px;contain:none}.dcm-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.dcm-list{height:42vh;min-height:240px;flex:none}}
+@container (max-width:640px){.dcm-dashboard{display:flex;flex-direction:column}.dcm-summary{grid-template-columns:1fr}.dcm-list{min-height:230px;flex:none}.dcm-breakdown{gap:0 8px}}
 `)
   }
-
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: ID }, Panel))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: ID, label: 'Agent能力管理' }, function Icon() { return h('span', { 'aria-hidden': true, className: 'dcm-sidebar-icon' }, '◈') }))
 }

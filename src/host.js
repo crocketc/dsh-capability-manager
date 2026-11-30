@@ -15,7 +15,7 @@ const builtinTools = new Set((
 ).split(' '))
 
 export function groupOf(name) {
-  if (name.startsWith('mcp__')) return 'mcp'
+  if (mcpServerOf(name)) return 'mcp'
   return builtinTools.has(name) ? 'builtin' : 'unknown'
 }
 
@@ -28,16 +28,35 @@ function projected(definition) {
   return { name, description, parameters, ...(deferLoading === true ? { deferLoading } : {}) }
 }
 
-function labelForTool(name, group) {
-  if (group === 'mcp') return name.split('__')[1]
+function mcpServerOf(name) {
+  if (typeof name !== 'string') return undefined
+  const match = /^mcp__(.+?)__(.+)$/.exec(name)
+  return match?.[1]
+}
+
+function pluginLabel(definition) {
+  const source = definition.source
+  const label = typeof source === 'object' && source !== null && source.kind === 'plugin'
+    ? source.plugin ?? source.name ?? source.id
+    : source?.plugin
+  return typeof label === 'string' && label.trim() ? label.trim()
+    : typeof definition.plugin === 'string' && definition.plugin.trim() ? definition.plugin.trim()
+      : '插件工具'
+}
+
+function labelForTool(name, group, definition) {
+  if (group === 'mcp') return mcpServerOf(name)
   if (group === 'builtin') return '内置工具'
-  return group === 'plugin' ? '插件工具' : '来源未知'
+  return group === 'plugin' ? pluginLabel(definition) : '来源未知'
 }
 
 export function groupForDefinition(definition) {
   const known = groupOf(definition.name)
   if (known !== 'unknown') return known
-  if (definition.source?.kind === 'plugin' || typeof definition.plugin === 'string') return 'plugin'
+  const sourcePlugin = definition.source?.plugin
+  if (definition.source?.kind === 'plugin'
+    || (typeof sourcePlugin === 'string' && sourcePlugin.trim())
+    || (typeof definition.plugin === 'string' && definition.plugin.trim())) return 'plugin'
   return 'unknown'
 }
 
@@ -164,7 +183,7 @@ export async function preview(ctx, facts, policy, globalDefinitions, declaration
     groups.set(tool.name, group)
     const available = defaultByName.has(tool.name)
     tools.set(tool.name, {
-      name: tool.name, description: tool.description, group, source: labelForTool(tool.name, group),
+      name: tool.name, description: tool.description, group, source: labelForTool(tool.name, group, tool),
       available, defaultEnabled: available, enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
       reason: available ? undefined : '当前预设无法单独挂载此工具',
       tokens: estimateTextTokens(JSON.stringify(projected(tool))) + 4,

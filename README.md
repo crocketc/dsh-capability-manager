@@ -101,6 +101,7 @@ npm pack --dry-run
 
 ## 项目资料
 
+- [Agent 能力管理交互原型](docs/prototype-agent-capability.html)：可在“当前实现”和“调整方案”间切换；方案以整体统计区域定高，并让注入明细同高、均分左右列。
 - [P0 范围与验收决定](docs/p0.md)
 - [术语表](GLOSSARY.md)
 - [问题反馈与源码](https://github.com/crocketc/dsh-capability-manager)

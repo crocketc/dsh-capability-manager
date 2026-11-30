@@ -320,12 +320,12 @@ export function formatBudget(measuredInput, count) {
     ['mcp-tools', 'MCP工具定义', native.mcpTokens],
     ['builtin-tools', '内置工具定义', native.dshTokens],
     ['plugin-tools', '其他插件工具定义', native.pluginTokens],
-    ['unknown-tools', '未归因工具定义', native.unknownTokens],
+    ['unknown-tools', '其他来源工具定义', native.unknownTokens],
     ['ptc-shared', 'PTC共享声明与模板', measured.ptc?.sharedTokens ?? 0],
     ['ptc-mcp-tools', 'PTC MCP工具声明', ptcAttribution.mcpTokens],
     ['ptc-builtin-tools', 'PTC 内置工具声明', ptcAttribution.dshTokens],
     ['ptc-plugin-tools', 'PTC其他插件工具声明', ptcAttribution.pluginTokens],
-    ['ptc-unknown-tools', 'PTC未归因工具声明', ptcAttribution.unknownTokens],
+    ['ptc-unknown-tools', 'PTC其他来源工具声明', ptcAttribution.unknownTokens],
     ['run-code', 'run_code入口', native.runCodeTokens],
   ];
   return {
