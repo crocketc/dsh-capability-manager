@@ -278,7 +278,7 @@ function apply(ctx) {
             h('small', null, 'Agent 能力小计'),
             h('strong', null, `${n(visibleBudget?.capability)} tok`),
             h('small', null, `${delta(data.budget.capability - data.savedBudget.capability)} tok 较已保存`),
-            h('small', { className: 'dcm-summary-total' }, `初始注入总量 ${n(visibleBudget?.total)} tok`)),
+            h('strong', { className: 'dcm-summary-total' }, `初始注入总量 ${n(visibleBudget?.total)} tok`)),
           metric('月度输入费用变化', fees, '较已保存 · 每月 1,500 次请求'))),
       h('article', { className: 'dcm-card dcm-injection' },
         h('div', { className: 'dcm-card-title' },
@@ -396,7 +396,7 @@ function apply(ctx) {
 .dcm-metric strong{display:block;font-size:clamp(14px,2.4vh,24px);line-height:1.1;margin:3px 0;overflow-wrap:anywhere}
 .dcm-agent-summary{display:flex;flex-direction:column;justify-content:center;gap:clamp(0px,.35vh,3px)}
 .dcm-agent-summary strong{font-weight:700}
-.dcm-agent-summary .dcm-summary-total{padding-top:2px;border-top:1px solid var(--line);color:var(--ink)}
+.dcm-agent-summary .dcm-summary-total{padding-top:2px;border-top:1px solid var(--line);color:var(--ink);font-size:clamp(14px,2.4vh,24px)}
 .dcm-fees{white-space:nowrap;font-size:.9em}
 .dcm-currency-code{font-size:.68em;color:var(--muted);font-weight:500;margin-left:4px}
 .dcm-injection{display:flex;flex-direction:column;min-height:0;contain:size}
