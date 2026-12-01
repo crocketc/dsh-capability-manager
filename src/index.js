@@ -9,7 +9,7 @@ import { formatBudget, readInitial, sdkDeclarations } from './accounting.js'
 import { importSkill, searchSkills } from './discovery.js'
 
 export const name = 'dsh-capability-manager'
-export const inject = ['connection', 'agentPresets', 'agents', 'workspaceRegistry', 'skills', 'tools', 'systemPrompt', 'agentDefaultModel', 'llm']
+export const inject = ['connection', 'agentPresets', 'agents', 'workspaceRegistry', 'skills', 'tools', 'systemPrompt', 'agentDefaultModel', 'llm', 'pluginManager']
 
 const presetNames = { standard: '标准模式', ptc: 'PTC 模式', minimal: '极简模式', cordis: '创造模式', creative: '创造模式' }
 const globalHome = () => resolve(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'))
@@ -41,6 +41,15 @@ function validatedPolicy(draft, saved, tools, skills) {
     clean[field] = [...new Set([...saved[field].filter(value => !editable.has(value)), ...draft[field].filter(value => editable.has(value))])]
   }
   return { ...clean, importedSkills: saved.importedSkills }
+}
+
+function categoryCountsFor(snapshot) {
+  const enabledTools = snapshot.tools.filter(row => row.enabled);
+  return {
+    tool: enabledTools.filter(row => row.group !== 'mcp').length,
+    mcp: enabledTools.filter(row => row.group === 'mcp').length,
+    skill: snapshot.skills.filter(row => row.enabled).length,
+  };
 }
 
 export async function apply(ctx) {
@@ -212,8 +221,8 @@ export async function apply(ctx) {
       if (save && !body.draft) throw makeError('缺少待保存的预设开关')
       const current = body.draft ? await preview(ctx, facts, draft, args, sdkDeclarations) : baseline
       if (save) await store.save(presetId, draft)
-      const budget = formatBudget(current.measured, current.count)
-      const savedBudget = save ? budget : formatBudget(baseline.measured, baseline.count)
+      const budget = formatBudget({ ...current.measured, categoryCounts: categoryCountsFor(current) }, current.count)
+      const savedBudget = save ? budget : formatBudget({ ...baseline.measured, categoryCounts: categoryCountsFor(baseline) }, baseline.count)
       let pricing
       try {
         const present = !!model && ctx.llm.listProviders().some(provider => provider.id === model.provider)
@@ -228,6 +237,17 @@ export async function apply(ctx) {
     })
   }
 
+  async function pluginVersion() {
+    const packageName = '@crocketc/dsh-capability-manager'
+    const bundle = (await ctx.pluginManager.listBundles()).find(row => row.name === packageName)
+    if (!bundle) return { version: '0.2.0', status: 'unmanaged' }
+    if (bundle.update !== 'registry') return { version: bundle.version, status: bundle.update ?? 'current' }
+    const listing = await ctx.pluginManager.listVersions(packageName)
+    if (listing.status !== 'listed') return { version: bundle.version, status: 'unavailable' }
+    const update = listing.versions.find(row => row.bundle && !row.deprecated && !row.incompatible && !row.prerelease)
+    return { version: bundle.version, ...(update ? { update: update.version } : {}), status: 'checked', source: 'npm' }
+  }
+
   async function route(request) {
     if (request.headers.get('x-dsh-capability-manager') !== '1' ||
         !request.headers.get('content-type')?.startsWith('application/json')) {
@@ -240,6 +260,7 @@ export async function apply(ctx) {
       try { body = JSON.parse(data) } catch { throw makeError('无效的 JSON 请求') }
       if (!body || typeof body !== 'object') throw makeError('无效的请求数据')
       if (body.action === 'state' || body.action === 'save') return Response.json(await state(body, body.action === 'save'))
+      if (body.action === 'plugin-version') return Response.json(await pluginVersion())
       if (body.action === 'search') return Response.json({ results: await searchSkills(body.source, body.query) })
       if (body.action === 'import') {
         const workspace = body.target === 'workspace' && ctx.workspaceRegistry.get(body.workspaceId)

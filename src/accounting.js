@@ -280,6 +280,14 @@ export function readInitial(recordEvents, context = {}) {
     ...(providerUsage === undefined ? {} : { providerUsage }),
   });
   measured.prompt.workspaceSkillCatalogTokens += workspaceSkillCatalogTokens;
+  const toolCounts = { tool: 0, mcp: 0 };
+  const seenToolNames = new Set();
+  for (const tool of measured.toolRows) {
+    if (seenToolNames.has(tool.name)) continue;
+    seenToolNames.add(tool.name);
+    if (tool.source === 'mcp') toolCounts.mcp++;
+    else toolCounts.tool++;
+  }
 
   return {
     ...(context.presetId === undefined ? {} : { presetId: context.presetId }),
@@ -293,6 +301,7 @@ export function readInitial(recordEvents, context = {}) {
     },
     measured,
     count: measured.toolRows.length + skillCount,
+    categoryCounts: { ...toolCounts, skill: skillCount },
     ...(workspaceSkillCatalogTokens > 0 ? { workspaceSkillCatalogTokens } : {}),
   };
 }
@@ -330,6 +339,7 @@ export function formatBudget(measuredInput, count) {
   ];
   return {
     count,
+    categoryCounts: measuredInput?.categoryCounts ?? { tool: 0, mcp: 0, skill: 0 },
     capability,
     total,
     breakdown: rows.filter(([, , tokens]) => tokens > 0).map(([key, label, tokens]) => ({ key, label, tokens })),

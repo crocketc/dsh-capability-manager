@@ -2,10 +2,12 @@ window.__ModuleLoader__.load({ id: '@crocketc/dsh-capability-manager', factory(r
 const React = require('react')
 
 /** Browser entry for the Agent Capability Manager panel. */
-const inject = ['slots']
+const inject = ['slots', 'pluginNavigation']
 
 const ID = 'dsh-capability-manager'
+const PACKAGE_NAME = '@crocketc/dsh-capability-manager'
 const ENDPOINT = '/api/dsh-capability-manager'
+const PLUGIN_VERSION = '0.2.0'
 const categories = [
   ['skill-catalog', '全局技能', '#7843d6'],
   ['workspace-skill-catalog', '工作区技能', '#c23080'],
@@ -50,6 +52,7 @@ function apply(ctx) {
 
   function Panel({ useSessions }) {
     const [data, setData] = useState(null)
+    const [pluginVersion, setPluginVersion] = useState({ version: PLUGIN_VERSION })
     const [draft, setDraft] = useState(null)
     const [savedPolicy, setSavedPolicy] = useState(null)
     const [busy, setBusy] = useState(false)
@@ -65,6 +68,7 @@ function apply(ctx) {
     const [skillGroup, setSkillGroup] = useState('global')
     const [skillSource, setSkillSource] = useState('skills.sh')
     const [discoverQuery, setDiscoverQuery] = useState('')
+    const [discoveryError, setDiscoveryError] = useState('')
     const [results, setResults] = useState([])
     const [target, setTarget] = useState('global')
     const [searching, setSearching] = useState(false)
@@ -99,6 +103,7 @@ function apply(ctx) {
     }, [sessionId])
 
     useEffect(() => { load() }, [load])
+    useEffect(() => { request('plugin-version').then(setPluginVersion).catch(() => {}) }, [])
     useEffect(() => () => { seq.current++; searchSeq.current++; refreshGeneration.current++; clearTimeout(debounce.current); clearTimeout(refreshTimer.current); clearTimeout(feedbackTimer.current) }, [])
 
     const refresh = useCallback((selection = {}, value = draft) => {
@@ -160,25 +165,26 @@ function apply(ctx) {
 
     const search = useCallback((query, source = skillSource) => {
       clearTimeout(debounce.current)
-      if (!query.trim()) { setResults([]); setSearching(false); return }
+      setDiscoveryError('')
       const requestId = ++searchSeq.current
+      if (!query.trim()) { setResults([]); setSearching(false); return }
       setSearching(true)
       debounce.current = setTimeout(async () => {
         try {
           const result = await request('search', { source, query: query.trim() })
           if (requestId === searchSeq.current) setResults(result.results || [])
-        } catch (err) { if (requestId === searchSeq.current) setError(err.message || String(err)) }
+        } catch (err) { if (requestId === searchSeq.current) setDiscoveryError(err.message || String(err)) }
         finally { if (requestId === searchSeq.current) setSearching(false) }
       }, 320)
     }, [skillSource])
 
     async function importSkill(selection) {
-      setBusy(true); setError(''); setNotice('')
+      setBusy(true); setError(''); setDiscoveryError(''); setNotice('')
       try {
         const result = await request('import', { selection, workspaceId: data?.workspaceId, target })
         setNotice(`已导入 ${result.name || selection.name || selection.id || '技能'}`)
         await load({ presetId: data?.presetId, workspaceId: data?.workspaceId, ...(changed ? { draft } : {}) })
-      } catch (err) { setError(err.message || String(err)) }
+      } catch (err) { setDiscoveryError(err.message || String(err)) }
       finally { setBusy(false) }
     }
 
@@ -195,15 +201,33 @@ function apply(ctx) {
     const n = value => Number(value || 0).toLocaleString('zh-CN')
     const labelGroup = value => ({ builtin: '内置工具', plugin: '插件工具', mcp: 'MCP 工具', unknown: '其他来源', global: '全局技能', workspace: '工作区技能' })[value] || value || '其他'
     const delta = value => `${value > 0 ? '+' : ''}${n(value)}`
+    const tokenSum = keys => (visibleBudget?.breakdown || []).reduce((total, row) => total + (keys.includes(row.key) ? row.tokens : 0), 0)
+    const categoryCounts = visibleBudget?.categoryCounts || data.budget?.categoryCounts || { tool: 0, mcp: 0, skill: 0 }
     const fee = value => new Intl.NumberFormat('zh-CN', { style: 'decimal', minimumFractionDigits: 2, maximumFractionDigits: 4, signDisplay: 'exceptZero' }).format(value)
     const fees = data.pricing?.minimum == null ? data.pricing?.status || '暂无适用费率'
       : h('span', { className: 'dcm-fees' },
         data.pricing.minimum === data.pricing.maximum ? fee(data.pricing.minimum) : `${fee(data.pricing.minimum)} ～ ${fee(data.pricing.maximum)}`,
         h('small', { className: 'dcm-currency-code' }, data.pricing.currency))
-    const heading = h(React.Fragment, null,
-      h('header', { className: 'dcm-head' },
-        h('h1', null, 'Agent 能力管理'),
-        h('div', { className: 'dcm-controls' },
+    const validGitHubRepository = value => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/.test(value)
+      || /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+(?:\/tree\/.+)?\/?$/.test(value)
+    const discoveryFeedback = discoveryError && h('div', { className: 'dcm-discovery-error', role: 'alert' },
+      h('span', null, discoveryError),
+      h('button', { type: 'button', onClick: () => setDiscoveryError(''), 'aria-label': '关闭错误提示', title: '关闭错误提示' }, '×'))
+    function searchDiscovery(value, source = skillSource) {
+      if (source === 'github' && value.trim() && !validGitHubRepository(value.trim())) {
+        clearTimeout(debounce.current)
+        searchSeq.current++
+        setResults([])
+        setSearching(false)
+        setDiscoveryError('请输入精确的 GitHub owner/repo 或公开仓库 URL')
+        return
+      }
+      search(value, source)
+    }
+    const heading = h('header', { className: 'dcm-head' },
+        h('div', { className: 'dcm-heading-main' },
+          h('h1', null, 'Agent 能力管理'),
+          h('div', { className: 'dcm-controls' },
           h('label', null, 'Agent 预设',
             h('select', {
               value: data.presetId || '',
@@ -216,14 +240,20 @@ function apply(ctx) {
               value: data.workspaceId || '',
               onChange: e => load({ presetId: data.presetId, workspaceId: e.target.value, ...(changed ? { draft } : {}) }),
             }, h('option', { value: '' }, '无工作区'), ...(data.workspaces || []).map(w => h('option', { key: w.id, value: w.id }, w.name)))))),
-      h('div', { className: 'dcm-actions' },
+        h('div', { className: 'dcm-heading-tools' },
+          h('a', { className: 'dcm-repository', href: 'https://github.com/crocketc/dsh-capability-manager', target: '_blank', rel: 'noreferrer', title: '打开 Agent 能力管理 GitHub 仓库', 'aria-label': '打开 Agent 能力管理 GitHub 仓库' },
+            h('svg', { viewBox: '0 0 24 24', 'aria-hidden': true }, h('path', { fill: 'currentColor', d: 'M12 .5C5.65.5.5 5.75.5 12.23c0 5.18 3.3 9.57 7.88 11.12.58.11.79-.26.79-.57v-2.17c-3.2.71-3.87-1.39-3.87-1.39-.53-1.36-1.28-1.72-1.28-1.72-1.05-.74.08-.73.08-.73 1.16.08 1.77 1.22 1.77 1.22 1.03 1.8 2.7 1.28 3.36.98.1-.76.4-1.28.73-1.57-2.55-.3-5.23-1.3-5.23-5.8 0-1.28.45-2.32 1.2-3.14-.12-.3-.52-1.49.11-3.1 0 0 .98-.32 3.2 1.2a10.85 10.85 0 0 1 5.82 0c2.22-1.52 3.2-1.2 3.2-1.2.63 1.61.23 2.8.12 3.1.75.82 1.2 1.86 1.2 3.14 0 4.51-2.69 5.5-5.26 5.79.41.36.78 1.06.78 2.14v3.18c0 .31.21.69.8.57A11.74 11.74 0 0 0 23.5 12.23C23.5 5.75 18.35.5 12 .5z' }))),
+          pluginVersion.update
+            ? h('button', { type: 'button', className: 'dcm-plugin-update', onClick: () => ctx.pluginNavigation.openBundle(PACKAGE_NAME), title: `更新来源：${pluginVersion.source || 'npm'}；打开 DSH 插件管理器执行更新` }, '新版本 ↑ ', pluginVersion.update)
+            : h('span', { className: 'dcm-plugin-version', title: `当前安装版本${pluginVersion.status === 'unavailable' ? '；暂时无法检查更新' : ''}` }, `v${pluginVersion.version || PLUGIN_VERSION}`),
+          h('div', { className: 'dcm-actions' },
         refreshStatus && h('small', { className: 'dcm-action-status', 'aria-live': 'polite' }, refreshStatus),
         h('button', {
           type: 'button', className: `dcm-refresh ${refreshing ? 'is-refreshing' : ''}`,
           disabled: refreshing || busy, onClick: refreshInventory,
           title: '刷新能力清单', 'aria-label': '刷新能力清单',
         }, h('span', { 'aria-hidden': true }, '↻')),
-        h('button', { className: 'dcm-primary', disabled: !changed || busy || refreshing, onClick: save }, busy ? '处理中…' : '保存预设')))
+        h('button', { className: 'dcm-primary', disabled: !changed || busy || refreshing, onClick: save }, busy ? '处理中…' : '保存预设'))))
 
     const displayedActual = showActual && data.actual
     const sessionOptions = sessions.ids.map(id => sessions.byId[id]).filter(row => row && !row.parentId)
@@ -241,10 +271,15 @@ function apply(ctx) {
           title('整体统计', '月度费用按每月 1,500 次模型请求、未命中缓存的输入费率估算。'),
           h('span', null, `计价模型 ${data.pricing?.model || '—'} · DSH 默认`)),
         h('div', { className: 'dcm-metrics' },
-          metric('已启用能力', `${n(data.budget?.count)} 项`, `${delta(data.budget.count - data.savedBudget.count)} 项较已保存`),
-          metric('能力注入 · 单次', `${n(data.budget?.capability)} tok`, `${delta(data.budget.capability - data.savedBudget.capability)} tok 较已保存`),
-          metric('初始注入 · 单次', `${n(data.budget?.total)} tok`, '含系统与其他自动注入'),
-          metric('月度输入费用变化', fees, '每月 1,500 次模型请求'))),
+          metric('工具', `${n(categoryCounts.tool)} 项`, `≈ ${n(tokenSum(['builtin-tools', 'plugin-tools', 'unknown-tools', 'ptc-builtin-tools', 'ptc-plugin-tools', 'ptc-unknown-tools', 'run-code']))} tok`),
+          metric('MCP 工具', `${n(categoryCounts.mcp)} 项`, `≈ ${n(tokenSum(['mcp-tools', 'ptc-mcp-tools']))} tok`),
+          metric('技能', `${n(categoryCounts.skill)} 项`, `≈ ${n(tokenSum(['skill-catalog', 'workspace-skill-catalog']))} tok`),
+          h('div', { className: 'dcm-metric dcm-agent-summary' },
+            h('small', null, 'Agent 能力小计'),
+            h('strong', null, `${n(visibleBudget?.capability)} tok`),
+            h('small', null, `${delta(data.budget.capability - data.savedBudget.capability)} tok 较已保存`),
+            h('small', { className: 'dcm-summary-total' }, `初始注入总量 ${n(visibleBudget?.total)} tok`)),
+          metric('月度输入费用变化', fees, '较已保存 · 每月 1,500 次请求'))),
       h('article', { className: 'dcm-card dcm-injection' },
         h('div', { className: 'dcm-card-title' },
           title(displayedActual ? '首请求注入明细 · 实际' : '首请求注入明细 · 估算', '按注入内容估算 token。技能按目录条目计量。预算排除用户消息、会话历史和工作区指令。'),
@@ -276,7 +311,7 @@ function apply(ctx) {
     const skillPanel = h('section', { className: 'dcm-card dcm-list' }, h('div', { className: 'dcm-listhead' }, h('h2', null, '技能'),
       tabs([['global', '全局技能'], ['workspace', '工作区技能'], ['discover', '发现技能']], skillGroup, setSkillGroup),
       skillGroup !== 'discover' && h('span', null, `${skillTab.filter(x => x.enabled).length} / ${skillTab.length} 已启用`)),
-      skillGroup === 'discover' ? h('div', { className: 'dcm-discover' }, h('div', { className: 'dcm-filter' }, h('select', { value: skillSource, onChange: e => { setSkillSource(e.target.value); search(discoverQuery, e.target.value) } }, h('option', { value: 'skills.sh' }, 'skills.sh'), h('option', { value: 'github' }, 'GitHub 仓库')), h('input', { type: 'search', value: discoverQuery, placeholder: '搜索技能或公开仓库', onChange: e => { setDiscoverQuery(e.target.value); search(e.target.value) }, 'aria-label': '搜索发现技能' })), h('div', { className: 'dcm-target' }, h('span', null, '导入到'), h('select', { value: target, onChange: e => setTarget(e.target.value) }, h('option', { value: 'global' }, 'DSH 全局技能'), h('option', { value: 'workspace', disabled: !data.workspaceId }, '当前工作区技能'))), h('div', { className: 'dcm-scroll' }, searching ? empty('正在搜索…') : results.length ? results.map(row => h('div', { className: 'dcm-row', key: row.id }, h('div', { className: 'dcm-row-info' }, h('strong', null, row.name), h('small', null, row.description || ''), h('small', null, `${row.source || skillSource} · ${row.repository || ''}${row.path ? `/${row.path}` : ''}`)), h('button', { className: 'dcm-button', disabled: busy, onClick: () => importSkill(row) }, '导入'))) : empty('输入关键词搜索技能目录')))
+      skillGroup === 'discover' ? h('div', { className: 'dcm-discover' }, h('div', { className: 'dcm-filter' }, h('select', { value: skillSource, onChange: e => { setSkillSource(e.target.value); setDiscoveryError(''); searchDiscovery(discoverQuery, e.target.value) }, 'aria-label': '发现技能来源' }, h('option', { value: 'skills.sh' }, 'skills.sh'), h('option', { value: 'github' }, 'GitHub 仓库')), h('input', { type: 'search', value: discoverQuery, placeholder: skillSource === 'github' ? 'owner/repo 或公开 GitHub 仓库 URL' : '搜索技能关键词', onChange: e => { setDiscoverQuery(e.target.value); searchDiscovery(e.target.value) }, 'aria-label': skillSource === 'github' ? '输入 GitHub 仓库' : '搜索技能关键词' })), discoveryFeedback, h('div', { className: 'dcm-target' }, h('span', null, '导入到'), h('select', { value: target, onChange: e => setTarget(e.target.value) }, h('option', { value: 'global' }, 'DSH 全局技能'), h('option', { value: 'workspace', disabled: !data.workspaceId }, '当前工作区技能'))), h('div', { className: 'dcm-scroll' }, searching ? empty('正在搜索…') : results.length ? results.map(row => h('div', { className: 'dcm-row', key: row.id }, h('div', { className: 'dcm-row-info' }, h('strong', null, row.name), h('small', null, row.description || ''), h('small', null, `${row.source || skillSource} · ${row.repository || ''}${row.path ? `/${row.path}` : ''}`)), h('button', { className: 'dcm-button', disabled: busy, onClick: () => importSkill(row) }, '导入'))) : empty(skillSource === 'github' ? '输入公开 GitHub 仓库查看可导入技能' : '输入关键词搜索技能目录')))
         : h(React.Fragment, null, h('div', { className: 'dcm-filter' }, h('input', { type: 'search', value: skillQuery, placeholder: '搜索名称、说明或来源', onChange: e => setSkillQuery(e.target.value), 'aria-label': '搜索技能' }), statusFilter(skillStatus, setSkillStatus)), h('div', { className: 'dcm-scroll', role: 'region', 'aria-label': '技能列表' }, skills.length ? skills.map(row => itemRow(row, 'skill')) : empty('没有符合条件的技能'))))
 
     return h('main', { className: 'dcm' }, h(Style), heading, error ? h('div', { className: 'dcm-error', role: 'alert' }, error) : null, notice ? h('div', { className: 'dcm-notice', role: 'status' }, notice) : null,
@@ -320,7 +355,9 @@ function apply(ctx) {
   function Style() {
     return h('style', null, `.dcm{--ink:#17243a;--muted:#68768a;--line:#dce3ed;--accent:#2867c8;color:var(--ink);font:14px/1.4 Inter,"Segoe UI",sans-serif;height:100%;min-height:0;padding:14px 16px;display:flex;flex-direction:column;overflow:auto;container-type:inline-size;background:#f3f6fa}
 .dcm *{box-sizing:border-box}
-.dcm-head{display:flex;align-items:center;justify-content:space-between;gap:30px;margin-bottom:3px}
+.dcm-head{display:flex;align-items:center;justify-content:space-between;gap:30px;margin-bottom:8px;min-width:0}
+.dcm-heading-main{display:flex;align-items:center;gap:30px;min-width:0;flex:1}
+.dcm-heading-tools{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex:none;min-width:0}
 .dcm h1{font-size:20px;margin:0;white-space:nowrap}
 .dcm h2{font-size:15px;margin:0}
 .dcm-muted{color:var(--muted);font-size:11px;margin:4px 0 0}
@@ -328,27 +365,38 @@ function apply(ctx) {
 .dcm-controls label{display:grid;gap:3px;font-size:10px;color:var(--muted)}
 .dcm select,.dcm input{min-width:125px;border:1px solid #bbc9da;border-radius:7px;padding:6px 8px;background:white;color:var(--ink);font:inherit}
 .dcm button{font:inherit;cursor:pointer}
-.dcm-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-height:34px;margin-bottom:9px}
+.dcm-actions{display:flex;align-items:center;justify-content:flex-end;gap:7px;min-height:34px}
 .dcm-action-status{margin-right:auto;color:var(--muted);font-size:11px}
+.dcm-repository{display:grid;place-items:center;width:27px;height:27px;border-radius:50%;background:#eef2f7;color:#536276}
+.dcm-repository:hover,.dcm-repository:focus-visible{background:#e3ecfa;color:#225fbd}
+.dcm-repository svg{width:16px;height:16px;display:block}
+.dcm-plugin-version{font-size:11px;color:#626d7c;white-space:nowrap}
+.dcm-plugin-update{border:1px solid #d5d8de;border-radius:999px;background:#fff;color:#6e747e;padding:5px 10px;font-size:11px;white-space:nowrap}
+.dcm-plugin-update:hover,.dcm-plugin-update:focus-visible{background:#f4f7fb;color:#245bb1}
 .dcm-primary,.dcm-button{border:1px solid #c7d2e1;border-radius:7px;padding:6px 11px;background:#fff;color:#24344b}
 .dcm-primary{background:#2867c8;border-color:#2867c8;color:white;font-weight:600}
 .dcm button:disabled{opacity:.48;cursor:not-allowed}
 .dcm-refresh{width:30px;height:30px;display:grid;place-items:center;border:1px solid #c7d2e1;border-radius:7px;background:white;color:#24344b;font-size:19px;line-height:1}
 .dcm-refresh.is-refreshing span{animation:dcm-spin .8s linear infinite}
 @keyframes dcm-spin{to{transform:rotate(360deg)}}
-.dcm-dashboard{flex:1;min-height:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:auto minmax(170px,1fr);gap:8px}
+.dcm-dashboard{flex:1;min-height:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:minmax(0,1fr) minmax(0,2fr);gap:8px}
 .dcm-summary{grid-column:1/-1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;min-height:0;align-items:stretch}
 .dcm-card{background:#fff;border:1px solid var(--line);border-radius:11px;box-shadow:0 2px 8px #24395408;min-width:0}
 .dcm-summary>.dcm-card{padding:9px 11px;min-height:0;overflow:hidden}
+.dcm-summary>.dcm-card:first-child{display:flex;flex-direction:column}
 .dcm-card-title,.dcm-listhead{display:flex;align-items:center;justify-content:space-between;gap:7px;min-width:0}
 .dcm-card-title h2{margin-right:auto;white-space:nowrap}
 .dcm-card-title>span,.dcm-listhead>span{font-size:10px;color:var(--muted)}
 .dcm-card-title select,.dcm-card-title .dcm-button{font-size:10px;padding:3px 5px;min-width:0;max-width:110px}
 .dcm-help{margin-left:4px;border:0;border-radius:50%;height:15px;width:15px;padding:0;background:#e7edf4;color:#58697e;font-size:10px!important}
-.dcm-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin:7px 0 0}
-.dcm-metric{padding:6px 7px;border:1px solid var(--line);border-radius:8px;background:#f8fafc;min-width:0}
-.dcm-metric small{display:block;color:var(--muted);font-size:10px;line-height:1.3}
-.dcm-metric strong{display:block;font-size:clamp(14px,1.35vw,19px);line-height:1.2;margin:3px 0;overflow-wrap:anywhere}
+.dcm-metrics{display:grid;flex:1;min-height:0;grid-template-columns:repeat(6,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr));gap:6px;margin:7px 0 0}
+.dcm-metric{grid-column:span 2;padding:6px 7px;border:1px solid var(--line);border-radius:8px;background:#f8fafc;min-width:0;overflow:hidden}
+.dcm-metric:nth-child(n+4){grid-column:span 3}
+.dcm-metric small{display:block;color:var(--muted);font-size:clamp(9px,1.1vh,13px);line-height:1.2;overflow-wrap:anywhere}
+.dcm-metric strong{display:block;font-size:clamp(14px,2.4vh,24px);line-height:1.1;margin:3px 0;overflow-wrap:anywhere}
+.dcm-agent-summary{display:flex;flex-direction:column;justify-content:center;gap:clamp(0px,.35vh,3px)}
+.dcm-agent-summary strong{font-weight:700}
+.dcm-agent-summary .dcm-summary-total{padding-top:2px;border-top:1px solid var(--line);color:var(--ink)}
 .dcm-fees{white-space:nowrap;font-size:.9em}
 .dcm-currency-code{font-size:.68em;color:var(--muted);font-weight:500;margin-left:4px}
 .dcm-injection{display:flex;flex-direction:column;min-height:0;contain:size}
@@ -389,13 +437,15 @@ function apply(ctx) {
 .dcm-tabs button{border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);padding:4px 1px;white-space:nowrap;font-size:11px}
 .dcm-tabs button.active{color:var(--accent);border-color:var(--accent);font-weight:600}
 .dcm-discover{display:flex;flex:1;min-height:0;flex-direction:column}
+.dcm-discovery-error{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid #f0c4bf;border-radius:7px;background:#fff0ee;color:#9c2f26;font-size:11px;line-height:1.35}
+.dcm-discovery-error button{flex:none;border:0;background:transparent;color:inherit;font-size:16px;line-height:1;cursor:pointer}
 .dcm-target{display:flex;align-items:center;gap:8px;padding:5px 9px;color:var(--muted);font-size:11px}
 .dcm-target select{padding:4px;min-width:0}
 .dcm-empty{padding:16px 4px;color:var(--muted);font-size:11px}
 .dcm-error,.dcm-notice{padding:7px 10px;margin:0 0 8px;border-radius:7px;font-size:11px}
 .dcm-error{color:#9c2f26;background:#fff0ee;border:1px solid #f0c4bf}
 .dcm-notice{color:#24623c;background:#effaf2;border:1px solid #c7e7ce}
-@media(max-width:850px){.dcm{padding:12px}.dcm-head{align-items:flex-start;flex-direction:column;gap:7px}.dcm-controls{justify-content:flex-start}.dcm-dashboard{display:flex;flex-direction:column;min-height:0}.dcm-summary{grid-template-columns:1fr}.dcm-summary>.dcm-card{min-height:120px}.dcm-injection{min-height:175px;contain:none}.dcm-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.dcm-list{height:42vh;min-height:240px;flex:none}}
+@media(max-width:850px){.dcm{padding:12px}.dcm-head{align-items:stretch;flex-direction:column;gap:7px}.dcm-heading-main{justify-content:space-between;gap:14px;flex-wrap:wrap}.dcm-heading-tools{justify-content:flex-end;flex-wrap:wrap}.dcm-controls{justify-content:flex-start}.dcm-dashboard{display:flex;flex-direction:column;min-height:0}.dcm-summary{grid-template-columns:1fr}.dcm-summary>.dcm-card{min-height:140px}.dcm-injection{min-height:175px;contain:none}.dcm-metrics{grid-template-columns:repeat(6,minmax(0,1fr));grid-template-rows:repeat(2,minmax(64px,auto))}.dcm-metric{grid-column:span 2}.dcm-metric:nth-child(n+4){grid-column:span 3}.dcm-list{height:42vh;min-height:240px;flex:none}}
 @container (max-width:640px){.dcm-dashboard{display:flex;flex-direction:column}.dcm-summary{grid-template-columns:1fr}.dcm-list{min-height:230px;flex:none}.dcm-breakdown{gap:0 8px}}
 `)
   }

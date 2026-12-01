@@ -86,6 +86,7 @@ test('reads only a settled initial header, tags provenance, and formats additive
   assert.equal(budget.count, 3);
   assert.equal(budget.capability, result.measured.totals.agentCapabilityTokens);
   assert.equal(budget.total, result.measured.totals.estimatedTotalTokens);
+  assert.deepEqual(budget.categoryCounts, { tool: 1, mcp: 0, skill: 1 });
   assert.ok(budget.breakdown.some(item => item.key === 'run-code'));
   assert.ok(budget.breakdown.some(item => item.key === 'ptc-shared'));
   assert.equal(budget.breakdown.reduce((sum, row) => sum + row.tokens, 0), budget.total);
