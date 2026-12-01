@@ -2,13 +2,15 @@
   "name": "@crocketc/dsh-capability-manager",
   "version": "0.2.0",
   "description": "Manage Agent capabilities and first-request token budgets in DeepSeek Harness",
+  "icon": "./icon.svg",
   "repository": "git+https://github.com/crocketc/dsh-capability-manager.git",
   "type": "module",
   "exports": {
     ".": "./src/index.js",
-    "./client": "./src/client.js"
+    "./client": "./src/client.js",
+    "./locale/*.json": "./locale/*.json"
   },
-  "files": ["src", "data", "cordis.patch.yml"],
+  "files": ["src", "data", "locale", "icon.svg", "cordis.patch.yml"],
   "engines": { "node": ">=24.9" },
   "scripts": { "test": "node --test" },
   "dsh": {

@@ -7,6 +7,7 @@ import { applyScopedToolVisibility, applySkillVisibility, groupForDefinition, in
 import { quoteMonthly } from './pricing.js'
 import { formatBudget, readInitial, sdkDeclarations } from './accounting.js'
 import { importSkill, searchSkills } from './discovery.js'
+import { formatGitHubComparison } from './plugin-update.js'
 
 export const name = 'dsh-capability-manager'
 export const inject = ['connection', 'agentPresets', 'agents', 'workspaceRegistry', 'skills', 'tools', 'systemPrompt', 'agentDefaultModel', 'llm', 'pluginManager']
@@ -241,11 +242,30 @@ export async function apply(ctx) {
     const packageName = '@crocketc/dsh-capability-manager'
     const bundle = (await ctx.pluginManager.listBundles()).find(row => row.name === packageName)
     if (!bundle) return { version: '0.2.0', status: 'unmanaged' }
-    if (bundle.update !== 'registry') return { version: bundle.version, status: bundle.update ?? 'current' }
-    const listing = await ctx.pluginManager.listVersions(packageName)
-    if (listing.status !== 'listed') return { version: bundle.version, status: 'unavailable' }
-    const update = listing.versions.find(row => row.bundle && !row.deprecated && !row.incompatible && !row.prerelease)
-    return { version: bundle.version, ...(update ? { update: update.version } : {}), status: 'checked', source: 'npm' }
+    if (bundle.update === 'registry') {
+      const listing = await ctx.pluginManager.listVersions(packageName)
+      if (listing.status !== 'listed') return { version: bundle.version, status: 'unavailable', source: 'npm' }
+      const update = listing.versions.find(row => row.bundle && !row.deprecated && !row.incompatible && !row.prerelease)
+      return { version: bundle.version, ...(update ? { update: update.version } : {}), status: 'checked', source: 'npm' }
+    }
+    if (bundle.update === 'git' && typeof bundle.source === 'string') {
+      const spec = bundle.source.replace(/^@[^@]+@/, '').replace(/^git\+/, '')
+      const match = spec.match(/^(?:github:|(?:https?|ssh):\/\/(?:git@)?github\.com\/)([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?(?:[#?].*)?$/i)
+      if (!match) return { version: bundle.version, status: 'unsupported', source: 'git' }
+      const installed = spec.match(/[&#](?:commit=)?([0-9a-f]{40})(?=$|[&#])/i)?.[1]
+      if (!installed) return { version: bundle.version, status: 'unsupported', source: 'git' }
+      try {
+        const response = await fetch(`https://api.github.com/repos/${match[1]}/${match[2]}/compare/${installed}...HEAD`, {
+          headers: { accept: 'application/vnd.github+json', 'user-agent': 'dsh-capability-manager' },
+        })
+        if (!response.ok) return { version: bundle.version, status: 'unavailable', source: 'git' }
+        const comparison = await response.json()
+        return formatGitHubComparison(bundle.version, installed, comparison)
+      } catch {
+        return { version: bundle.version, status: 'unavailable', source: 'git' }
+      }
+    }
+    return { version: bundle.version, status: bundle.update ?? 'unsupported' }
   }
 
   async function route(request) {

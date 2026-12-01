@@ -7,6 +7,9 @@ const inject = ['slots', 'pluginNavigation']
 const ID = 'dsh-capability-manager'
 const PACKAGE_NAME = '@crocketc/dsh-capability-manager'
 const ENDPOINT = '/api/dsh-capability-manager'
+const MARKET_CAPABILITIES_PATH = '/dsh-market/api/v1/capabilities'
+const MARKET_UPDATES_PATH = '/dsh-market/api/v1/updates'
+const MARKET_OPERATIONS_PATH = '/dsh-market/api/v1/operations'
 const PLUGIN_VERSION = '0.2.0'
 const categories = [
   ['skill-catalog', '全局技能', '#7843d6'],
@@ -50,6 +53,40 @@ function apply(ctx) {
     })
   }
 
+  async function marketApi(signal) {
+    try {
+      const capabilityResponse = await fetch(MARKET_CAPABILITIES_PATH, { credentials: 'same-origin', signal })
+      if (!capabilityResponse.ok) return undefined
+      const capability = await capabilityResponse.json()
+      if (capability.schema !== 'dsh-market/update-api/v1' || capability.apiVersion !== 1 ||
+        capability.stability === undefined || !capability.features?.check || !capability.features?.update || !capability.features?.progress ||
+        capability.endpoints?.updates !== MARKET_UPDATES_PATH || capability.endpoints?.operations !== MARKET_OPERATIONS_PATH) return undefined
+      return true
+    } catch {
+      return undefined
+    }
+  }
+
+  async function checkMarketUpdate(installedSource, installedVersion, signal) {
+    try {
+      if (!['npm', 'git'].includes(installedSource)) return undefined
+      if (!await marketApi(signal)) return undefined
+      const response = await fetch(`${MARKET_UPDATES_PATH}?name=${encodeURIComponent(PACKAGE_NAME)}&force=1`, { credentials: 'same-origin', signal })
+      if (!response.ok) return undefined
+      const result = await response.json()
+      if (result.schema !== 'dsh-market/update-api/v1' || result.package?.name !== PACKAGE_NAME) return undefined
+      const item = result.package
+      const reportedSource = typeof item.source === 'string' ? item.source : item.source?.kind
+      const marketSource = ({ github: 'git', git: 'git', npm: 'npm', registry: 'npm' })[String(reportedSource || '').toLowerCase()]
+      if (!marketSource || marketSource !== installedSource || item.installedVersion !== installedVersion ||
+        (item.updateAvailable && typeof item.latestVersion !== 'string')) return undefined
+      return { version: item.installedVersion, ...(item.updateAvailable ? { update: item.latestVersion } : {}),
+        status: 'checked', source: marketSource, market: true }
+    } catch {
+      return undefined
+    }
+  }
+
   function Panel({ useSessions }) {
     const [data, setData] = useState(null)
     const [pluginVersion, setPluginVersion] = useState({ version: PLUGIN_VERSION })
@@ -58,6 +95,9 @@ function apply(ctx) {
     const [busy, setBusy] = useState(false)
     const [refreshing, setRefreshing] = useState(false)
     const [refreshStatus, setRefreshStatus] = useState('')
+    const [updateProgress, setUpdateProgress] = useState('')
+    const [updateFallback, setUpdateFallback] = useState(false)
+    const [updatingPlugin, setUpdatingPlugin] = useState(false)
     const [error, setError] = useState('')
     const [notice, setNotice] = useState('')
     const [toolQuery, setToolQuery] = useState('')
@@ -78,6 +118,8 @@ function apply(ctx) {
     const feedbackTimer = useRef(null)
     const refreshGeneration = useRef(0)
     const searchSeq = useRef(0)
+    const updateInFlight = useRef(false)
+    const updateController = useRef(null)
     const sessions = useSessions(state => state)
     const activeSession = Object.values(sessions.byId).find(session => (session.retainedBy?.mainView ?? 0) > 0)?.id
     const [recordSession, setRecordSession] = useState(undefined)
@@ -103,8 +145,17 @@ function apply(ctx) {
     }, [sessionId])
 
     useEffect(() => { load() }, [load])
-    useEffect(() => { request('plugin-version').then(setPluginVersion).catch(() => {}) }, [])
-    useEffect(() => () => { seq.current++; searchSeq.current++; refreshGeneration.current++; clearTimeout(debounce.current); clearTimeout(refreshTimer.current); clearTimeout(feedbackTimer.current) }, [])
+    useEffect(() => {
+      let active = true
+      request('plugin-version').then(local => checkMarketUpdate(local.source, local.version).then(result => result || local))
+        .then(result => { if (active && result.status !== 'unavailable') setPluginVersion(result) }).catch(() => {})
+      return () => { active = false }
+    }, [])
+    useEffect(() => () => {
+      seq.current++; searchSeq.current++; refreshGeneration.current++
+      updateController.current?.abort()
+      clearTimeout(debounce.current); clearTimeout(refreshTimer.current); clearTimeout(feedbackTimer.current)
+    }, [])
 
     const refresh = useCallback((selection = {}, value = draft) => {
       clearTimeout(refreshTimer.current)
@@ -120,14 +171,83 @@ function apply(ctx) {
       setRefreshStatus('正在刷新能力清单…')
       setError('')
       const succeeded = await load({ presetId: data.presetId, workspaceId: data.workspaceId, ...(draft ? { draft } : {}) }, true)
+      let versionCheck = '插件版本检查暂不可用'
+      try {
+        const localVersion = await request('plugin-version')
+        const nextVersion = await checkMarketUpdate(localVersion.source, localVersion.version) || localVersion
+        if (generation === refreshGeneration.current && nextVersion.status !== 'unavailable') setPluginVersion(nextVersion)
+        versionCheck = nextVersion.status === 'checked'
+          ? '插件版本检查完成'
+          : nextVersion.status === 'unsupported'
+            ? '插件来源暂不支持版本检查'
+            : nextVersion.status === 'unavailable'
+              ? '插件版本检查暂不可用'
+              : '插件版本状态已刷新'
+      } catch {
+        // Keep the last successful version result if local source checking also fails.
+      }
       if (generation !== refreshGeneration.current) return
       setRefreshing(false)
-      if (succeeded === undefined) {
-        setRefreshStatus('')
-        return
-      }
-      setRefreshStatus(succeeded ? '能力清单已刷新' : '刷新失败')
+      const inventoryCheck = succeeded === true ? '能力清单已刷新' : succeeded === false ? '能力清单刷新失败' : '能力清单刷新状态已变化'
+      setRefreshStatus(`${inventoryCheck}；${versionCheck}`)
       feedbackTimer.current = setTimeout(() => setRefreshStatus(''), 1800)
+    }
+
+    async function updatePlugin() {
+      if (!pluginVersion.market) { ctx.pluginNavigation.openBundle(PACKAGE_NAME); return }
+      if (updateInFlight.current) return
+      updateInFlight.current = true
+      const controller = new AbortController()
+      updateController.current = controller
+      setUpdatingPlugin(true)
+      setUpdateFallback(false)
+      setUpdateProgress('正在通过插件市场更新…')
+      try {
+        const localVersion = await request('plugin-version', {}, controller.signal)
+        const verifiedMarketVersion = await checkMarketUpdate(localVersion.source, localVersion.version, controller.signal)
+        if (controller.signal.aborted) return
+        if (!verifiedMarketVersion?.market || verifiedMarketVersion.source !== localVersion.source) {
+          ctx.pluginNavigation.openBundle(PACKAGE_NAME); setUpdateProgress('插件市场来源校验未通过，已打开 DSH 插件管理器'); return
+        }
+        if (!verifiedMarketVersion.update) {
+          setPluginVersion(verifiedMarketVersion)
+          setUpdateProgress('插件已是最新版本')
+          return
+        }
+        const response = await fetch(MARKET_UPDATES_PATH, { method: 'POST', credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' }, body: JSON.stringify({ packageName: PACKAGE_NAME }), signal: controller.signal })
+        if (!response.ok) throw new Error(`更新请求失败 (${response.status})`)
+        const { operationId } = await response.json()
+        if (!operationId) throw new Error('更新接口未返回操作编号')
+        for (let attempt = 0; attempt < 300; attempt++) {
+          const progress = await fetch(`${MARKET_OPERATIONS_PATH}?operationId=${encodeURIComponent(operationId)}`, { credentials: 'same-origin', signal: controller.signal })
+          if (!progress.ok) throw new Error(`读取更新进度失败 (${progress.status})`)
+          const operation = await progress.json()
+          const state = operation.operation || operation
+          setUpdateProgress(state.message || state.step || state.status || '正在更新…')
+          if (['succeeded', 'failed', 'cancelled', 'rolled-back'].includes(state.status)) {
+            if (state.status === 'rolled-back') {
+              setUpdateProgress(state.message || '更新失败，已回滚到更新前版本')
+              setUpdateFallback(true)
+              return
+            }
+            if (state.status === 'failed' || state.status === 'cancelled') throw new Error(state.message || '更新未完成')
+            if (state.installedVersion) setPluginVersion({ version: state.installedVersion, status: 'checked', source: pluginVersion.source })
+            setUpdateProgress(state.restartRequired ? '更新完成，请重启 DSH' : '更新完成')
+            return
+          }
+          await new Promise(resolve => setTimeout(resolve, 1000))
+        }
+        throw new Error('等待更新结果超时，请在插件市场已安装页面查看状态')
+      } catch (error) {
+        if (controller.signal.aborted) return
+        setUpdateProgress(error.message || '市场更新不可用，请在 DSH 插件管理器中更新')
+        setUpdateFallback(true)
+      } finally {
+        updateInFlight.current = false
+        if (updateController.current === controller) updateController.current = null
+        if (!controller.signal.aborted) setUpdatingPlugin(false)
+      }
     }
 
     const changed = JSON.stringify(draft) !== JSON.stringify(savedPolicy || {})
@@ -202,7 +322,11 @@ function apply(ctx) {
     const labelGroup = value => ({ builtin: '内置工具', plugin: '插件工具', mcp: 'MCP 工具', unknown: '其他来源', global: '全局技能', workspace: '工作区技能' })[value] || value || '其他'
     const delta = value => `${value > 0 ? '+' : ''}${n(value)}`
     const tokenSum = keys => (visibleBudget?.breakdown || []).reduce((total, row) => total + (keys.includes(row.key) ? row.tokens : 0), 0)
-    const categoryCounts = visibleBudget?.categoryCounts || data.budget?.categoryCounts || { tool: 0, mcp: 0, skill: 0 }
+    const actualCounts = visibleBudget?.categoryCounts
+    const categoryCounts = actualCounts || data.budget?.categoryCounts || { tool: 0, mcp: 0, skill: 0 }
+    const actualCategoryCountsMissing = showActual && data.actual && (!actualCounts ||
+      Number(actualCounts.tool || 0) + Number(actualCounts.mcp || 0) + Number(actualCounts.skill || 0) === 0) && (visibleBudget?.count > 0)
+    const countLabel = key => actualCategoryCountsMissing ? '—' : n(categoryCounts[key])
     const fee = value => new Intl.NumberFormat('zh-CN', { style: 'decimal', minimumFractionDigits: 2, maximumFractionDigits: 4, signDisplay: 'exceptZero' }).format(value)
     const fees = data.pricing?.minimum == null ? data.pricing?.status || '暂无适用费率'
       : h('span', { className: 'dcm-fees' },
@@ -244,10 +368,14 @@ function apply(ctx) {
           h('a', { className: 'dcm-repository', href: 'https://github.com/crocketc/dsh-capability-manager', target: '_blank', rel: 'noreferrer', title: '打开 Agent 能力管理 GitHub 仓库', 'aria-label': '打开 Agent 能力管理 GitHub 仓库' },
             h('svg', { viewBox: '0 0 24 24', 'aria-hidden': true }, h('path', { fill: 'currentColor', d: 'M12 .5C5.65.5.5 5.75.5 12.23c0 5.18 3.3 9.57 7.88 11.12.58.11.79-.26.79-.57v-2.17c-3.2.71-3.87-1.39-3.87-1.39-.53-1.36-1.28-1.72-1.28-1.72-1.05-.74.08-.73.08-.73 1.16.08 1.77 1.22 1.77 1.22 1.03 1.8 2.7 1.28 3.36.98.1-.76.4-1.28.73-1.57-2.55-.3-5.23-1.3-5.23-5.8 0-1.28.45-2.32 1.2-3.14-.12-.3-.52-1.49.11-3.1 0 0 .98-.32 3.2 1.2a10.85 10.85 0 0 1 5.82 0c2.22-1.52 3.2-1.2 3.2-1.2.63 1.61.23 2.8.12 3.1.75.82 1.2 1.86 1.2 3.14 0 4.51-2.69 5.5-5.26 5.79.41.36.78 1.06.78 2.14v3.18c0 .31.21.69.8.57A11.74 11.74 0 0 0 23.5 12.23C23.5 5.75 18.35.5 12 .5z' }))),
           pluginVersion.update
-            ? h('button', { type: 'button', className: 'dcm-plugin-update', onClick: () => ctx.pluginNavigation.openBundle(PACKAGE_NAME), title: `更新来源：${pluginVersion.source || 'npm'}；打开 DSH 插件管理器执行更新` }, '新版本 ↑ ', pluginVersion.update)
-            : h('span', { className: 'dcm-plugin-version', title: `当前安装版本${pluginVersion.status === 'unavailable' ? '；暂时无法检查更新' : ''}` }, `v${pluginVersion.version || PLUGIN_VERSION}`),
+            ? h('button', { type: 'button', className: 'dcm-plugin-update', onClick: updatePlugin, disabled: updatingPlugin, title: `更新来源：${pluginVersion.source || 'npm'}` }, updatingPlugin ? '正在更新…' : `新版本 ↑ ${pluginVersion.update}`)
+            : h('span', { className: 'dcm-plugin-version', title: pluginVersion.detail || (pluginVersion.status === 'unsupported'
+              ? 'Git 来源暂时无法精确检查更新'
+              : `当前安装版本${pluginVersion.status === 'unavailable' ? '；暂时无法检查更新' : ''}`) },
+            `v${pluginVersion.version || PLUGIN_VERSION}${pluginVersion.status === 'unsupported' ? ' · 无法精确检查' : ''}`),
           h('div', { className: 'dcm-actions' },
-        refreshStatus && h('small', { className: 'dcm-action-status', 'aria-live': 'polite' }, refreshStatus),
+        (refreshStatus || updateProgress) && h('small', { className: 'dcm-action-status', 'aria-live': 'polite' }, updateProgress || refreshStatus),
+        updateFallback && h('button', { type: 'button', className: 'dcm-button', onClick: () => ctx.pluginNavigation.openBundle(PACKAGE_NAME) }, '打开 DSH 插件管理器'),
         h('button', {
           type: 'button', className: `dcm-refresh ${refreshing ? 'is-refreshing' : ''}`,
           disabled: refreshing || busy, onClick: refreshInventory,
@@ -271,9 +399,9 @@ function apply(ctx) {
           title('整体统计', '月度费用按每月 1,500 次模型请求、未命中缓存的输入费率估算。'),
           h('span', null, `计价模型 ${data.pricing?.model || '—'} · DSH 默认`)),
         h('div', { className: 'dcm-metrics' },
-          metric('工具', `${n(categoryCounts.tool)} 项`, `≈ ${n(tokenSum(['builtin-tools', 'plugin-tools', 'unknown-tools', 'ptc-builtin-tools', 'ptc-plugin-tools', 'ptc-unknown-tools', 'run-code']))} tok`),
-          metric('MCP 工具', `${n(categoryCounts.mcp)} 项`, `≈ ${n(tokenSum(['mcp-tools', 'ptc-mcp-tools']))} tok`),
-          metric('技能', `${n(categoryCounts.skill)} 项`, `≈ ${n(tokenSum(['skill-catalog', 'workspace-skill-catalog']))} tok`),
+          metric('工具', `${countLabel('tool')} 项`, `≈ ${n(tokenSum(['builtin-tools', 'plugin-tools', 'unknown-tools', 'ptc-builtin-tools', 'ptc-plugin-tools', 'ptc-unknown-tools', 'run-code']))} tok`),
+          metric('MCP 工具', `${countLabel('mcp')} 项`, `≈ ${n(tokenSum(['mcp-tools', 'ptc-mcp-tools']))} tok`),
+          metric('技能', `${countLabel('skill')} 项`, `≈ ${n(tokenSum(['skill-catalog', 'workspace-skill-catalog']))} tok`),
           h('div', { className: 'dcm-metric dcm-agent-summary' },
             h('small', null, 'Agent 能力小计'),
             h('strong', null, `${n(visibleBudget?.capability)} tok`),
@@ -396,7 +524,7 @@ function apply(ctx) {
 .dcm-metric strong{display:block;font-size:clamp(14px,2.4vh,24px);line-height:1.1;margin:3px 0;overflow-wrap:anywhere}
 .dcm-agent-summary{display:flex;flex-direction:column;justify-content:center;gap:clamp(0px,.35vh,3px)}
 .dcm-agent-summary strong{font-weight:700}
-.dcm-agent-summary .dcm-summary-total{padding-top:2px;border-top:1px solid var(--line);color:var(--ink);font-size:clamp(14px,2.4vh,24px)}
+.dcm-agent-summary .dcm-summary-total{padding-top:2px;border-top:1px solid var(--line);color:var(--ink);font-size:clamp(14px,2.4vh,24px);font-weight:700}
 .dcm-fees{white-space:nowrap;font-size:.9em}
 .dcm-currency-code{font-size:.68em;color:var(--muted);font-weight:500;margin-left:4px}
 .dcm-injection{display:flex;flex-direction:column;min-height:0;contain:size}
