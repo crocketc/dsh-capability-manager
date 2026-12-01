@@ -10,7 +10,7 @@ const ENDPOINT = '/api/dsh-capability-manager'
 const MARKET_CAPABILITIES_PATH = '/dsh-market/api/v1/capabilities'
 const MARKET_UPDATES_PATH = '/dsh-market/api/v1/updates'
 const MARKET_OPERATIONS_PATH = '/dsh-market/api/v1/operations'
-const PLUGIN_VERSION = '0.2.0'
+const PLUGIN_VERSION = '0.3.0'
 const categories = [
   ['skill-catalog', '全局技能', '#7843d6'],
   ['workspace-skill-catalog', '工作区技能', '#c23080'],

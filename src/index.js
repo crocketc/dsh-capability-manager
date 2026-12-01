@@ -241,7 +241,7 @@ export async function apply(ctx) {
   async function pluginVersion() {
     const packageName = '@crocketc/dsh-capability-manager'
     const bundle = (await ctx.pluginManager.listBundles()).find(row => row.name === packageName)
-    if (!bundle) return { version: '0.2.0', status: 'unmanaged' }
+    if (!bundle) return { version: '0.3.0', status: 'unmanaged' }
     if (bundle.update === 'registry') {
       const listing = await ctx.pluginManager.listVersions(packageName)
       if (listing.status !== 'listed') return { version: bundle.version, status: 'unavailable', source: 'npm' }
