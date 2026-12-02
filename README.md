@@ -1,10 +1,28 @@
-# DSH Agent 能力管理
+<div align="center">
+  <img src="icon.svg" alt="Agent 能力管理图标" width="88" height="88">
+  <h1>DSH Agent 能力管理</h1>
+  <p><strong>按 Agent 预设管理工具与技能，并看清它们在新会话首个模型请求中的注入规模。</strong></p>
+  <p>
+    <code>准备发布 0.3.0</code>
+    <code>DSH 0.2.2-rc.5</code>
+    <code>Web profile</code>
+    <code>Node.js ≥24.9</code>
+  </p>
+</div>
 
-**按 Agent 预设管理工具与技能，并看清它们在新会话首个模型请求中的注入规模。**
+Agent 能力管理是一个可插拔的 DeepSeek Harness（DSH）Web 插件。它把预设能力开关、逐项 token 预算和首请求注入统计放在同一个面板中，让你在配置时了解 Agent 会向模型提供哪些能力、预计占用多少上下文。
 
-Agent 能力管理是一个可插拔的 DeepSeek Harness（DSH）Web 插件。它把预设能力开关、逐项 token 预算和首请求注入统计放在同一个面板中，帮助你在配置阶段判断：当前 Agent 会向模型提供哪些能力，这些能力大约占用多少上下文。
+## 功能截图
 
-> 准备发布版本：`0.3.0` · DSH 兼容性基线：`0.2.2-rc.5` · Web profile
+以下截图来自 DSH `0.2.2-rc.5` Web profile 中运行的插件。统计数字会随当前预设、工作区和能力目录变化。
+
+### 能力总览与首请求预算
+
+![DSH 中的 Agent 能力管理总览，展示能力统计、首请求注入明细和版本状态](docs/screenshots/capability-dashboard.png)
+
+### 调整开关后的即时预览
+
+![关闭一项工具后，能力数量、token 预算和费用预览即时更新](docs/screenshots/budget-preview-after-toggle.png)
 
 ## 能做什么
 
@@ -16,7 +34,7 @@ Agent 能力管理是一个可插拔的 DeepSeek Harness（DSH）Web 插件。�
 - **估算费用变化**：以 DSH 当前默认模型为计价模型，按每月 1,500 次请求估算能力开关变化带来的输入费用差值。
 - **检查插件更新**：加载时自动检查，手动刷新也检查 npm 或 GitHub 来源；dsh-market 公共 Update API v1 可用时由其提供检查和更新进度，否则按当前安装来源回退检查，并把更新交给 DSH 插件管理器。
 
-## 安装
+## 快速开始
 
 需要已安装 DSH，并使用 Node.js `>=24.9`。将 `web` 替换为目标 profile：
 
@@ -101,10 +119,3 @@ npm install
 npm test
 npm pack --dry-run
 ```
-
-## 项目资料
-
-- [Agent 能力管理交互原型](docs/prototype-agent-capability.html)：展示已确认的 0.3.0 面板目标态，可切换预设和工作区检查预算、明细与自适应布局。
-- [P0 范围与验收决定](docs/p0.md)
-- [术语表](GLOSSARY.md)
-- [问题反馈与源码](https://github.com/crocketc/dsh-capability-manager)

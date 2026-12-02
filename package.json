@@ -10,7 +10,7 @@
     "./client": "./src/client.js",
     "./locale/*.json": "./locale/*.json"
   },
-  "files": ["src", "data", "locale", "icon.svg", "cordis.patch.yml"],
+  "files": ["src", "data", "locale", "icon.svg", "cordis.patch.yml", "docs/screenshots"],
   "engines": { "node": ">=24.9" },
   "scripts": { "test": "node --test" },
   "dsh": {
