@@ -11,6 +11,8 @@ const MARKET_CAPABILITIES_PATH = '/dsh-market/api/v1/capabilities'
 const MARKET_UPDATES_PATH = '/dsh-market/api/v1/updates'
 const MARKET_OPERATIONS_PATH = '/dsh-market/api/v1/operations'
 const PLUGIN_VERSION = '0.3.0'
+const WORKSPACE_VIEW_PERSIST_KEY = 'dsh.workspace.view.v5'
+const ARCHIVED_FILTERS = new Set(['default', 'show', 'only'])
 const categories = [
   ['skill-catalog', '全局技能', '#7843d6'],
   ['workspace-skill-catalog', '工作区技能', '#c23080'],
@@ -36,9 +38,87 @@ function budgetRows(budget) {
   })).filter(row => row.show)
 }
 
+const sessionPicker = {
+  workspaceViewStore(slots) {
+    const entry = slots?.entries('sidebar.workspaces').find(candidate => candidate.store?.spec?.persist === WORKSPACE_VIEW_PERSIST_KEY)
+    try {
+      const store = entry?.store?.create?.()
+      return store && typeof store.getSnapshot === 'function' && typeof store.subscribe === 'function' ? store : undefined
+    } catch {
+      return undefined
+    }
+  },
+
+  readArchivedFilter(slots) {
+    const filter = this.workspaceViewStore(slots)?.getSnapshot()?.archivedFilter
+    return ARCHIVED_FILTERS.has(filter) ? filter : 'default'
+  },
+
+  subscribeArchivedFilter(slots, listener) {
+    let store
+    let unsubscribeStore = () => {}
+    const attach = () => {
+      const nextStore = this.workspaceViewStore(slots)
+      if (nextStore === store) return
+      unsubscribeStore()
+      store = nextStore
+      unsubscribeStore = store?.subscribe(listener) ?? (() => {})
+      listener()
+    }
+    const unsubscribeSlots = slots.subscribe('sidebar.workspaces', () => {
+      attach()
+    })
+    attach()
+    return () => {
+      unsubscribeStore()
+      unsubscribeSlots()
+    }
+  },
+
+  currentSidebarSessionId(sessions) {
+    let session = Object.values(sessions?.byId ?? {}).find(row => (row.retainedBy?.mainView ?? 0) > 0)
+    const seen = new Set()
+    while ((session?.origin === 'subagent' || session?.origin === 'side') && session.parentId !== undefined && !seen.has(session.id)) {
+      seen.add(session.id)
+      const parent = sessions.byId[session.parentId]
+      if (!parent) break
+      session = parent
+    }
+    return session?.id
+  },
+
+  options(sessions, archivedSessionIds, archivedFilter, t) {
+    const archived = new Set(archivedSessionIds ?? [])
+    const current = this.currentSidebarSessionId(sessions)
+    return (sessions?.ids ?? []).flatMap(id => {
+      const row = sessions.byId?.[id]
+      if (!row || row.origin === 'subagent' || row.origin === 'side' || (row.blank && row.id !== current)) return []
+      const isArchived = archived.has(row.id)
+      if (archivedFilter === 'only' ? !isArchived : archivedFilter !== 'show' && isArchived) return []
+      return [{ id: row.id, label: row.blank ? t('session.new') : row.title || t('session.untitled') }]
+    })
+  },
+
+  selectedSessionId(explicitSessionId, currentSessionId, visibleOptions) {
+    if (visibleOptions.some(row => row.id === explicitSessionId)) return explicitSessionId
+    return visibleOptions.some(row => row.id === currentSessionId) ? currentSessionId : undefined
+  },
+
+  selectionReducer(state, action) {
+    switch (action.type) {
+      case 'select':
+        return { sessionId: action.sessionId || undefined, showActual: !!action.sessionId }
+      case 'toggle-view':
+        return { ...state, showActual: !state.showActual }
+      default:
+        return state
+    }
+  },
+}
+
 function apply(ctx) {
   const h = React.createElement
-  const { useCallback, useEffect, useRef, useState } = React
+  const { useCallback, useEffect, useReducer, useRef, useState } = React
 
   function request(action, payload = {}, signal) {
     return fetch(ENDPOINT, {
@@ -87,7 +167,7 @@ function apply(ctx) {
     }
   }
 
-  function Panel({ useSessions }) {
+  function Panel({ useSessions, useWorkspaces, t }) {
     const [data, setData] = useState(null)
     const [pluginVersion, setPluginVersion] = useState({ version: PLUGIN_VERSION })
     const [draft, setDraft] = useState(null)
@@ -121,10 +201,20 @@ function apply(ctx) {
     const updateInFlight = useRef(false)
     const updateController = useRef(null)
     const sessions = useSessions(state => state)
-    const activeSession = Object.values(sessions.byId).find(session => (session.retainedBy?.mainView ?? 0) > 0)?.id
-    const [recordSession, setRecordSession] = useState(undefined)
-    const [showActual, setShowActual] = useState(false)
-    const sessionId = recordSession ?? activeSession
+    const archivedSessionIds = useWorkspaces(state => state.archivedSessionIds)
+    const [archivedFilter, setArchivedFilter] = useState(() => sessionPicker.readArchivedFilter(ctx.slots))
+    const [recordSelection, dispatchRecordSelection] = useReducer(sessionPicker.selectionReducer, { sessionId: undefined, showActual: false })
+    const sessionOptions = sessionPicker.options(sessions, archivedSessionIds, archivedFilter, t)
+    const activeSession = sessionPicker.currentSidebarSessionId(sessions)
+    const currentVisibleSession = sessionPicker.selectedSessionId(undefined, activeSession, sessionOptions)
+    const sessionId = sessionPicker.selectedSessionId(recordSelection.sessionId, currentVisibleSession, sessionOptions)
+    const showActual = recordSelection.showActual
+
+    useEffect(() => {
+      return sessionPicker.subscribeArchivedFilter(ctx.slots, () => {
+        setArchivedFilter(sessionPicker.readArchivedFilter(ctx.slots))
+      })
+    }, [])
 
     const load = useCallback(async (selection = {}, quiet = false) => {
       const current = ++seq.current
@@ -384,7 +474,6 @@ function apply(ctx) {
         h('button', { className: 'dcm-primary', disabled: !changed || busy || refreshing, onClick: save }, busy ? '处理中…' : '保存预设'))))
 
     const displayedActual = showActual && data.actual
-    const sessionOptions = sessions.ids.map(id => sessions.byId[id]).filter(row => row && !row.parentId)
     const detailRows = [
       ...breakdown.filter(row => !['base-system', 'automatic'].includes(row.key)),
       { key: 'capability', label: 'Agent 能力小计', tokens: visibleBudget.capability, emphasis: true },
@@ -413,9 +502,9 @@ function apply(ctx) {
           title(displayedActual ? '首请求注入明细 · 实际' : '首请求注入明细 · 估算', '按注入内容估算 token。技能按目录条目计量。预算排除用户消息、会话历史和工作区指令。'),
           sessionOptions.length > 0 && h('select', {
             'aria-label': '核对首请求的会话', value: sessionId || '',
-            onChange: event => { setRecordSession(event.target.value); setShowActual(!!event.target.value) },
-          }, h('option', { value: '' }, '选择会话核对'), ...sessionOptions.map(row => h('option', { key: row.id, value: row.id }, row.displayTitle))),
-          data.actual && h('button', { className: 'dcm-button', onClick: () => setShowActual(!showActual) }, displayedActual ? '查看预算' : '查看实际')),
+            onChange: event => dispatchRecordSelection({ type: 'select', sessionId: event.target.value }),
+          }, h('option', { value: '' }, '选择会话核对'), ...sessionOptions.map(row => h('option', { key: row.id, value: row.id }, row.label))),
+          data.actual && h('button', { className: 'dcm-button', onClick: () => dispatchRecordSelection({ type: 'toggle-view' }) }, displayedActual ? '查看预算' : '查看实际')),
         h('div', { className: 'dcm-bar', 'aria-hidden': true }, ...breakdown.filter(row => row.tokens).map(row => h('i', {
           key: row.key, title: `${row.label} ${n(row.tokens)} tok`, style: { background: row.color, flexGrow: row.tokens },
         }))),
@@ -577,9 +666,9 @@ function apply(ctx) {
 @container (max-width:640px){.dcm-dashboard{display:flex;flex-direction:column}.dcm-summary{grid-template-columns:1fr}.dcm-list{min-height:230px;flex:none}.dcm-breakdown{gap:0 8px}}
 `)
   }
-  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: ID }, Panel))
+  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: ID, locale: 'workspace' }, Panel))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: ID, label: 'Agent能力管理' }, function Icon() { return h('span', { 'aria-hidden': true, className: 'dcm-sidebar-icon' }, '◈') }))
 }
 
-return { inject, apply }
+return { inject, apply, sessionPicker }
 } })
