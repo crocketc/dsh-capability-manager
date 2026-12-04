@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { apply } from '../src/index.js'
 import { openPolicyStore } from '../src/policy.js'
 
-async function runtime(t) {
+async function runtime(t, { preset = 'standard', supportsSkills = false, disabledSkills = [] } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'dsh-capability-policy-'))
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -20,7 +20,7 @@ async function runtime(t) {
   let masked = new Set()
   const agent = { ctx: { tools: { restrict({ deny }) { masked = new Set(deny); return () => masked.clear() } } } }
   const other = { ctx: {} }
-  const inherited = [{ name: 'global-tool' }]
+  const inherited = [{ name: 'global-tool' }, ...(supportsSkills ? [{ name: 'skill' }] : [])]
   const own = [{ name: 'local-tool' }]
   const tools = {
     view(scope) {
@@ -33,13 +33,18 @@ async function runtime(t) {
     definitions(scope) { return [...this.view(scope).visible.values()] },
     executable(name, scope) { return this.view(scope).registrations.get(name)?.definition },
   }
-  const skills = { list: async () => [], get: async () => undefined, snapshot: async () => ({ skills: [] }) }
+  const availableSkill = { name: 'release-checklist', description: 'Check a release.', source: 'global' }
+  const skills = {
+    list: async () => [availableSkill],
+    get: async name => name === availableSkill.name ? availableSkill : undefined,
+    snapshot: async () => ({ skills: [availableSkill] }),
+  }
   const ctx = {
     tools, skills,
     agents: { get: () => agent },
     agentPresets: {
-      composedPreset: () => 'standard',
-      list: async () => [{ id: 'standard' }],
+      composedPreset: () => preset,
+      list: async () => [{ id: preset }],
       acquireScope: async () => ({ key: {}, async [Symbol.asyncDispose]() {} }),
     },
     workspaceRegistry: { list: () => [] },
@@ -50,7 +55,7 @@ async function runtime(t) {
   }
   const file = join(home, 'dsh-capability-manager.json')
   const store = await openPolicyStore(file)
-  await store.save('standard', { disabledTools: ['global-tool', 'local-tool'] })
+  await store.save(preset, { disabledTools: ['global-tool', 'local-tool'], disabledSkills })
   await apply(ctx)
   return { agent, other, ctx, home, file, handlers, post: body => route(new Request('http://localhost/plugin', {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-capability-manager': '1' },
@@ -64,6 +69,25 @@ test('a disabled scoped tool is absent from declarations and execution only in t
   assert.deepEqual(ctx.tools.definitions(agent), [])
   assert.equal(ctx.tools.executable('local-tool', agent), undefined)
   assert.equal(ctx.tools.executable('local-tool', other)?.name, 'local-tool')
+})
+
+test('an unsupported preset cannot load skill bodies through agent retrieval', async t => {
+  const { agent, ctx, handlers } = await runtime(t, { preset: 'minimal' })
+  handlers.get('agent/created')({ agent, source: 'startup' })
+
+  assert.equal(await ctx.skills.get('release-checklist', { scope: agent }), undefined)
+  assert.deepEqual(await ctx.skills.list({ scope: agent }), [])
+})
+
+test('a supported preset enforces each disabled skill at the retrieval boundary', async t => {
+  const { agent, other, ctx, handlers } = await runtime(t, {
+    preset: 'standard', supportsSkills: true, disabledSkills: ['release-checklist'],
+  })
+  handlers.get('agent/created')({ agent, source: 'startup' })
+
+  assert.equal(await ctx.skills.get('release-checklist', { scope: agent }), undefined)
+  assert.deepEqual(await ctx.skills.list({ scope: agent }), [])
+  assert.equal((await ctx.skills.get('release-checklist', { scope: other }))?.name, 'release-checklist')
 })
 
 test('a destination appearing between duplicate detection and publication does not persist an import', async t => {

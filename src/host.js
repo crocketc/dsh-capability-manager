@@ -158,12 +158,13 @@ export async function inspectPreset(ctx, scope, cwd, model) {
   const ptc = !!ptcSection || typeof root.renderSdk === 'function'
   const runCode = ptc ? (legacy ? root.describe(defaults).schemas : api.getAll(scope).map(projected))
     .find(tool => tool.name === 'run_code') : undefined
-  const skills = await ctx.skills.list({ scope, cwd })
-  return { legacy, defaults, ptc, ptcSection, runCode, skills, scope, model }
+  const supportsSkills = defaults.some(tool => tool.name === 'skill')
+  const skills = supportsSkills ? await ctx.skills.list({ scope, cwd }) : []
+  return { legacy, defaults, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
 }
 
 export async function preview(ctx, facts, policy, globalDefinitions, declarations) {
-  const { legacy, defaults, ptcSection, ptc, runCode, skills, scope, model } = facts
+  const { legacy, defaults, ptcSection, ptc, runCode, skills, supportsSkills, scope, model } = facts
   const defaultByName = new Map(defaults.map(tool => [tool.name, tool]))
   const fixed = name => reservedTools.has(name)
   const selected = new Map(defaults.filter(tool => fixed(tool.name) || toolEnabled(policy, tool.name, true)).map(tool => [tool.name, tool]))
@@ -205,7 +206,7 @@ export async function preview(ctx, facts, policy, globalDefinitions, declaration
       }
     }
   }
-  const skillRows = skills.map(skill => {
+  const skillRows = (supportsSkills ? skills : []).map(skill => {
     const workspace = isWorkspaceSkill(skill)
     const available = defaultByName.has('skill') && (skill.invocation?.modelInvocable !== false || skill.invocation?.userInvocable !== false)
     return {
@@ -247,7 +248,7 @@ export async function preview(ctx, facts, policy, globalDefinitions, declaration
   for (const row of measured.toolRows) if (tools.has(row.name)) tools.get(row.name).tokens = row.tokens
   return {
     measured, tools: [...tools.values()], groups,
-    skills: skillRows.map(({ line, modelInvocable, workspace, ...row }) => row),
+    skills: skillRows.map(({ line, modelInvocable, workspace, ...row }) => row), supportsSkills,
     count: selected.size + Number(Boolean(runCode) && !selected.has('run_code')) + skillRows.filter(skill => skill.enabled).length,
   }
 }
