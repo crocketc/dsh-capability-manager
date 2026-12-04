@@ -72,9 +72,51 @@ export function readDefinitions(api, scope) {
     : [...api.getAll(scope)]
 }
 
+const stepFilterMark = Symbol.for('dsh-capability-manager.step-filter')
+
+function methodOwner(value, name) {
+  let owner = value
+  while (owner !== null && owner !== Object.prototype) {
+    if (Object.prototype.hasOwnProperty.call(owner, name)) return owner
+    owner = Object.getPrototypeOf(owner)
+  }
+}
+
+function filteredStepToolSet(set, hidden) {
+  if (!set || typeof set.view !== 'function' || typeof set.dispose !== 'function') return set
+  return Object.freeze({
+    dispose: () => set.dispose(),
+    view(scope) {
+      const original = set.view(scope)
+      if (!original || typeof original[Symbol.iterator] !== 'function') return original
+      return new Map([...original].filter(([name]) => !hidden.has(name)))
+    },
+  })
+}
+
 export function applyScopedToolVisibility(api, policyForScope) {
-  // RC5 uses the same view for discovery, step admission and direct execution.
-  // Its native restriction only applies to inherited registrations.
+  // DSH 0.2.2 resolves one per-step tool set that drives native declarations,
+  // PTC bindings, and execution lookup. Filter that shared set so scoped
+  // registrations obey the same switch as inherited tools.
+  const owner = methodOwner(api, 'resolve')
+  const originalResolve = owner?.resolve
+  if (typeof originalResolve === 'function') {
+    if (originalResolve[stepFilterMark]) return () => {}
+    const patched = async function (...args) {
+      const set = await originalResolve.apply(this, args)
+      const agent = args[0]?.agent
+      const disabled = policyForScope(agent)?.disabledTools
+      return disabled?.length ? filteredStepToolSet(set, new Set(disabled)) : set
+    }
+    patched[stepFilterMark] = true
+    owner.resolve = patched
+    return () => {
+      if (owner.resolve === patched) owner.resolve = originalResolve
+    }
+  }
+
+  // Compatibility with Hosts whose tool API exposes a shared scope view.
+  // `tools.restrict()` alone does not hide registrations owned by the Agent.
   if (typeof api.view !== 'function') return () => {}
   const original = api.view
   function view(scope) {
