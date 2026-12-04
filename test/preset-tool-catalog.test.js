@@ -15,7 +15,7 @@ async function runtime(t) {
     await rm(home, { recursive: true, force: true })
   })
 
-  const presetIds = ['standard', 'ptc', 'minimal', 'creative', 'custom']
+  const presetIds = ['standard', 'ptc', 'minimal', 'cordis', 'custom']
   const scopes = new Map(presetIds.map(id => [id, { id }]))
   const definitions = new Map([
     ['standard', [
@@ -24,7 +24,7 @@ async function runtime(t) {
     ]],
     ['ptc', [{ name: 'bash', description: 'Run a command', parameters: {} }]],
     ['minimal', [{ name: 'todo_write', description: 'Update tasks', parameters: {} }]],
-    ['creative', [
+    ['cordis', [
       { name: 'mcp__docs__search', description: 'Search docs', parameters: {} },
       { name: 'third_party', description: 'A callable tool', parameters: {} },
     ]],
@@ -58,16 +58,16 @@ async function runtime(t) {
     },
   }
   await apply(ctx)
-  return presetId => route(new Request('http://localhost/api/dsh-capability-manager', {
+  return body => route(new Request('http://localhost/api/dsh-capability-manager', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-dsh-capability-manager': '1' },
-      body: JSON.stringify({ action: 'state', presetId }),
+      body: JSON.stringify(body),
     }))
 }
 
 test('the catalog uses scoped Agent tools for builtin and registered custom presets', async t => {
-  const state = await runtime(t)
-  const response = await state('standard')
+  const post = await runtime(t)
+  const response = await post({ action: 'state', presetId: 'standard' })
   assert.equal(response.status, 200)
   const { tools } = await response.json()
 
@@ -79,16 +79,36 @@ test('the catalog uses scoped Agent tools for builtin and registered custom pres
   assert.deepEqual([byName.get('third_party').group, byName.get('third_party').source], ['unknown', '来源未知'])
   assert.equal(byName.get('mcp__docs__search').reason, '当前预设无法单独挂载此工具')
 
-  for (const presetId of ['standard', 'ptc', 'minimal', 'creative', 'custom']) {
-    const stateResponse = await state(presetId)
+  for (const presetId of ['standard', 'ptc', 'minimal', 'cordis', 'custom']) {
+    const stateResponse = await post({ action: 'state', presetId })
     assert.equal(stateResponse.status, 200)
     const presetTools = new Map((await stateResponse.json()).tools.map(tool => [tool.name, tool]))
     const ownTool = {
       standard: 'read', ptc: 'bash', minimal: 'todo_write',
-      creative: 'mcp__docs__search', custom: 'custom_plugin_tool',
+      cordis: 'mcp__docs__search', custom: 'custom_plugin_tool',
     }[presetId]
     assert.equal(presetTools.get(ownTool).available, true, `${presetId} tool is available`)
     assert.equal(presetTools.get(ownTool).defaultEnabled, true, `${presetId} tool is enabled by default`)
     assert.equal(presetTools.get('cordis_inspect'), undefined)
   }
+})
+
+test('a tool outside the preset range is unavailable and cannot be saved as enabled', async t => {
+  const post = await runtime(t)
+  const initialResponse = await post({ action: 'state', presetId: 'standard' })
+  const initial = await initialResponse.json()
+  const outside = initial.tools.find(tool => tool.name === 'mcp__docs__search')
+  assert.equal(outside.available, false)
+  assert.equal(outside.enabled, false)
+
+  const saveResponse = await post({ action: 'save', presetId: 'standard', draft: {
+    disabledTools: [], enabledTools: ['mcp__docs__search'], disabledSkills: [], enabledSkills: [],
+  } })
+  assert.equal(saveResponse.status, 200)
+  const saved = await saveResponse.json()
+  assert.deepEqual(saved.policy.enabledTools, [])
+  const afterResponse = await post({ action: 'state', presetId: 'standard' })
+  const after = await afterResponse.json()
+  assert.equal(after.tools.find(tool => tool.name === 'mcp__docs__search').available, false)
+  assert.equal(after.tools.find(tool => tool.name === 'mcp__docs__search').enabled, false)
 })
