@@ -79,6 +79,6 @@ export function toolEnabled(policy, name, original) {
 }
 
 export function skillEnabled(policy, name) {
-  return !policy.disabledSkills.includes(name) &&
+  return policy.supportsSkills !== false && !policy.disabledSkills.includes(name) &&
     (!policy.importedSkills.includes(name) || policy.enabledSkills.includes(name))
 }

@@ -78,12 +78,13 @@ export async function apply(ctx) {
       previous()
       settingRestrictions.delete(agent)
     }
+    policies.delete(agent)
     if (!presetId) {
-      policies.delete(agent)
       return
     }
     const policy = store.get(presetId)
-    const names = ctx.tools.view?.(agent)?.restrictableNames ?? new Set(readDefinitions(ctx.tools, agent).map(tool => tool.name))
+    const availableTools = readDefinitions(ctx.tools, agent)
+    const names = ctx.tools.view?.(agent)?.restrictableNames ?? new Set(availableTools.map(tool => tool.name))
     const deny = policy.disabledTools.filter(tool => names.has(tool))
     if (deny.length) {
       const releaseMask = agent.ctx.tools.restrict({ deny })
@@ -94,7 +95,10 @@ export async function apply(ctx) {
       removedOnDispose.add(dispose)
       settingRestrictions.set(agent, dispose)
     }
-    policies.set(agent, policy)
+    policies.set(agent, {
+      ...policy,
+      supportsSkills: availableTools.some(tool => tool.name === 'skill') && !policy.disabledTools.includes('skill'),
+    })
   }
 
   ctx.on('agent/created', ({ agent, source }) => {
@@ -198,7 +202,7 @@ export async function apply(ctx) {
     if (!preset?.available) {
       if (save) throw makeError(preset?.reason ?? '当前没有可用的 Agent 预设')
       return { ...shell, tools: [], skills: [], budget: emptyBudget, savedBudget: emptyBudget,
-        pricing: { status: '默认模型不可用' } }
+        supportsSkills: false, pricing: { status: '默认模型不可用' } }
     }
 
     let model
@@ -234,6 +238,7 @@ export async function apply(ctx) {
 
       const actual = await getRecord(body.sessionId)
       return { ...shell, policy: save ? store.get(presetId) : policy, tools: current.tools, skills: current.skills,
+        supportsSkills: current.supportsSkills,
         budget, savedBudget, pricing, actual }
     })
   }
