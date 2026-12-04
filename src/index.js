@@ -208,7 +208,9 @@ export async function apply(ctx) {
     const addTools = tools => {
       for (const tool of tools) if (!otherTools.has(tool.name) && tool.name !== 'run_code') otherTools.set(tool.name, tool)
     }
-    try { addTools(readDefinitions(ctx.tools)) } catch { /* Web profiles can have no unscoped executor. */ }
+    // A scope-less tool view is the registry catalog, not proof that an Agent
+    // can call each entry. Build candidates only from definitions exposed by a
+    // concrete preset scope so internal registrations never enter the catalog.
     await Promise.all(presets.filter(row => row.available && row.id !== presetId).map(row =>
       usingPreset(ctx, row.id, scope => addTools(readDefinitions(ctx.tools, scope))).catch(error => {
         ctx.logger.debug(`Capability inventory for ${row.id}: ${String(error)}`)
