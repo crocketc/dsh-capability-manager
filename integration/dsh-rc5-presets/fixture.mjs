@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
-import { resolve, dirname } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { boot, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
 import { applyScopedToolVisibility } from '../../src/host.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const home = await mkdtemp(resolve(here, '.tmp-dsh-rc5-presets-'))
+const workspace = await mkdtemp(join(tmpdir(), 'dsh-rc5-agent-workspace-'))
 process.env.DSH_HOME = home
 const config = resolve(home, 'cordis.yml')
 await writeFile(config, '[]\n', 'utf8')
@@ -76,7 +78,7 @@ try {
       let agentScope
       const handle = await ctx.agents.create({
         sessionId: randomUUID(),
-        meta: { cwd: home, agentPreset: presetId },
+        meta: { cwd: workspace, agentPreset: presetId },
         agentOptions: { provider: 'fixture', model: 'fixture' },
         setup: async scope => {
           agentScope = scope
@@ -132,6 +134,7 @@ try {
 } finally {
   for (const handle of handles.reverse()) await handle.dispose()
   await ctx?.fiber.dispose()
+  await rm(workspace, { recursive: true, force: true })
   await rm(home, { recursive: true, force: true })
 }
 

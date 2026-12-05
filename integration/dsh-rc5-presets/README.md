@@ -26,4 +26,6 @@ The package pins `@deepseek-ai/dsh-app-boot`, `dsh-base`, `dsh-web-app`, `dsh-ag
 
 The real Web App patch normally expects a running web host. This fixture does not start the HTTP transport, so it applies one additional test-only overlay disabling exactly `webserver`, `web-runtime`, and `connection`. All other base and Web App plugins load normally; the original four preset declarations and all their plugin rows remain mounted. The Host Loader reports nine Web-only entries as pending because their services are absent. Those pending services are unrelated to preset registry composition, tool resolution, prompt assembly, or the native/PTC tool execution paths checked here.
 
-The fixture writes its temporary profile and helper plugin under its own package directory so Node resolves the pinned `node_modules` exactly as the Host Loader expects. It removes that temporary directory after the run.
+The fixture writes its temporary profile and helper plugin under its own package directory so Node resolves the pinned `node_modules` exactly as the Host Loader expects. It removes the temporary profile and session workspace after the run.
+
+The actual Agent session uses a separate workspace under the operating system's temporary directory. This avoids Windows ACL grant failures seen when the PTC sandbox tries to prepare a `workspace-write` grant for a repository checkout path. The fixture still exercises the real PTC executor with the DSH sandbox policy active; it does not validate ACL provisioning for arbitrary user workspaces.
