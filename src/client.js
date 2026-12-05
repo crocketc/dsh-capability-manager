@@ -236,6 +236,26 @@ function apply(ctx) {
 
     useEffect(() => { load() }, [load])
     useEffect(() => {
+      if (!data || typeof data.toolRegistryRevision !== 'number') return
+      let active = true
+      let checking = false
+      const checkRegistry = async () => {
+        if (checking || busy || refreshing) return
+        checking = true
+        try {
+          const latest = await request('catalog-revision')
+          if (!active || latest.revision === data.toolRegistryRevision) return
+          await load({ presetId: data.presetId, workspaceId: data.workspaceId, ...(draft ? { draft } : {}) }, true)
+        } catch {
+          // Keep the last usable catalog when the lightweight revision check is unavailable.
+        } finally {
+          checking = false
+        }
+      }
+      const interval = setInterval(checkRegistry, 3000)
+      return () => { active = false; clearInterval(interval) }
+    }, [data?.toolRegistryRevision, data?.presetId, data?.workspaceId, draft, busy, refreshing, load])
+    useEffect(() => {
       let active = true
       request('plugin-version').then(local => checkMarketUpdate(local.source, local.version).then(result => result || local))
         .then(result => { if (active && result.status !== 'unavailable') setPluginVersion(result) }).catch(() => {})

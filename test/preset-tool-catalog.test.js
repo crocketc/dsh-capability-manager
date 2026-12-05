@@ -26,6 +26,9 @@ async function runtime(t) {
     ['minimal', [{ name: 'todo_write', description: 'Update tasks', parameters: {} }]],
     ['cordis', [
       { name: 'mcp__docs__search', description: 'Search docs', parameters: {} },
+      { name: 'mcp__docs__lookup', description: 'Look up docs', parameters: {} },
+      { name: 'mcp__gated__snapshot', description: 'Gated MCP tool', parameters: {} },
+      { name: 'mcp__deferred__search', description: 'Deferred MCP tool', parameters: {}, deferLoading: true },
       { name: 'third_party', description: 'A callable tool', parameters: {} },
     ]],
     ['custom', [{ name: 'custom_plugin_tool', description: 'A custom tool', parameters: {}, plugin: 'custom-tools' }]],
@@ -33,9 +36,20 @@ async function runtime(t) {
   const internalOnly = { name: 'cordis_inspect', description: 'Inspect DSH internals', parameters: {} }
   let route
   const handlers = new Map()
+  const registrations = new Map()
+  for (const [presetId, tools] of definitions) {
+    registrations.set(presetId, new Map(tools.map(tool => [tool.name, {
+      definition: tool,
+      ...(tool.name === 'mcp__gated__snapshot' ? { when: () => false } : {}),
+    }])))
+  }
   const ctx = {
     tools: {
       getAll(scope) { return scope ? definitions.get(scope.id) ?? [] : [...definitions.values()].flat().concat(internalOnly) },
+      view(scope) {
+        const tools = scope ? definitions.get(scope.id) ?? [] : [...definitions.values()].flat()
+        return { visible: new Map(tools.map(tool => [tool.name, tool])), registrations: registrations.get(scope?.id) ?? new Map() }
+      },
       selectRoot() { return { sections: [] } },
     },
     skills: { list: async () => [] },
@@ -58,15 +72,30 @@ async function runtime(t) {
     },
   }
   await apply(ctx)
-  return body => route(new Request('http://localhost/api/dsh-capability-manager', {
+  const post = body => route(new Request('http://localhost/api/dsh-capability-manager', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-dsh-capability-manager': '1' },
       body: JSON.stringify(body),
     }))
+  const addMcpSchema = (tool, scopes = presetIds) => {
+    for (const presetId of scopes) {
+      definitions.get(presetId).push(tool)
+      registrations.get(presetId).set(tool.name, { definition: tool })
+    }
+    handlers.get('tools/change')?.()
+  }
+  const removeMcpSchema = (name, scopes = presetIds) => {
+    for (const presetId of scopes) {
+      definitions.set(presetId, definitions.get(presetId).filter(tool => tool.name !== name))
+      registrations.get(presetId).delete(name)
+    }
+    handlers.get('tools/change')?.()
+  }
+  return { post, addMcpSchema, removeMcpSchema, handlers }
 }
 
 test('the catalog uses scoped Agent tools for builtin and registered custom presets', async t => {
-  const post = await runtime(t)
+  const { post } = await runtime(t)
   const response = await post({ action: 'state', presetId: 'standard' })
   assert.equal(response.status, 200)
   const { tools } = await response.json()
@@ -94,7 +123,7 @@ test('the catalog uses scoped Agent tools for builtin and registered custom pres
 })
 
 test('a tool outside the preset range is unavailable and cannot be saved as enabled', async t => {
-  const post = await runtime(t)
+  const { post } = await runtime(t)
   const initialResponse = await post({ action: 'state', presetId: 'standard' })
   const initial = await initialResponse.json()
   const outside = initial.tools.find(tool => tool.name === 'mcp__docs__search')
@@ -111,4 +140,56 @@ test('a tool outside the preset range is unavailable and cannot be saved as enab
   const after = await afterResponse.json()
   assert.equal(after.tools.find(tool => tool.name === 'mcp__docs__search').available, false)
   assert.equal(after.tools.find(tool => tool.name === 'mcp__docs__search').enabled, false)
+})
+
+test('the MCP catalog exposes individual stable schemas and excludes gated or deferred tools from request counts', async t => {
+  const { post } = await runtime(t)
+  const response = await post({ action: 'state', presetId: 'cordis' })
+  assert.equal(response.status, 200)
+  const state = await response.json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+
+  assert.equal(byName.get('mcp__docs__search').source, 'docs')
+  assert.equal(byName.get('mcp__docs__lookup').source, 'docs')
+  assert.equal(byName.get('mcp__docs__search').available, true)
+  assert.equal(byName.get('mcp__docs__lookup').available, true)
+  assert.equal(byName.get('mcp__gated__snapshot').available, false)
+  assert.equal(byName.get('mcp__gated__snapshot').enabled, false)
+  assert.equal(byName.get('mcp__deferred__search').available, false)
+  assert.equal(byName.get('mcp__deferred__search').enabled, false)
+  assert.equal(state.budget.categoryCounts.mcp, 2)
+})
+
+test('the MCP catalog revision and rows refresh after DSH registry changes', async t => {
+  const { post, addMcpSchema, removeMcpSchema } = await runtime(t)
+  const beforeRevision = await (await post({ action: 'catalog-revision' })).json()
+  const before = await (await post({ action: 'state', presetId: 'standard' })).json()
+  assert.equal(before.tools.some(tool => tool.name === 'mcp__calendar__events'), false)
+
+  addMcpSchema({ name: 'mcp__calendar__events', description: 'List calendar events', parameters: {} })
+  const afterRevision = await (await post({ action: 'catalog-revision' })).json()
+  assert.ok(afterRevision.revision > beforeRevision.revision)
+  const draft = { disabledTools: ['read'], enabledTools: [], disabledSkills: [], enabledSkills: [] }
+  const after = await (await post({ action: 'state', presetId: 'standard', draft })).json()
+  const mounted = after.tools.find(tool => tool.name === 'mcp__calendar__events')
+  assert.equal(mounted.available, true)
+  assert.equal(mounted.defaultEnabled, true)
+  assert.equal(mounted.enabled, true, 'a newly registered MCP schema follows the target preset default capability set')
+  assert.equal(after.tools.find(tool => tool.name === 'read').enabled, false, 'registry refresh preserves the current unsaved switch draft')
+
+  removeMcpSchema('mcp__calendar__events')
+  const removed = await (await post({ action: 'state', presetId: 'standard' })).json()
+  assert.equal(removed.tools.some(tool => tool.name === 'mcp__calendar__events'), false)
+})
+
+test('a schema registered only in another preset stays outside this preset switch range', async t => {
+  const { post, addMcpSchema } = await runtime(t)
+  addMcpSchema({ name: 'mcp__calendar__events', description: 'List calendar events', parameters: {} }, ['cordis'])
+
+  const standard = await (await post({ action: 'state', presetId: 'standard' })).json()
+  const schema = standard.tools.find(tool => tool.name === 'mcp__calendar__events')
+  assert.ok(schema)
+  assert.equal(schema.group, 'mcp')
+  assert.equal(schema.available, false)
+  assert.equal(schema.enabled, false)
 })
