@@ -60,6 +60,23 @@ export function groupForDefinition(definition) {
   return 'unknown'
 }
 
+export function mcpToolIsMountable(api, scope, definition, registryView) {
+  if (groupForDefinition(definition) !== 'mcp') return true
+  if (definition.deferLoading === true) return false
+  const registrations = registryView?.registrations ?? api?.view?.(scope)?.registrations
+  if (!(registrations instanceof Map)) return false
+  const registration = registrations.get(definition.name)
+  return !!registration && registration.definition === definition && registration.when === undefined
+}
+
+function unavailableMcpTools(registryView) {
+  if (!(registryView?.registrations instanceof Map)) return []
+  return [...registryView.registrations.values()]
+    .filter(registration => groupForDefinition(registration.definition) === 'mcp'
+      && !mcpToolIsMountable(undefined, undefined, registration.definition, registryView))
+    .map(registration => registration.definition.name)
+}
+
 export function isWorkspaceSkill(skill) {
   return skill.source?.startsWith('project-') === true
 }
@@ -105,7 +122,9 @@ export function applyScopedToolVisibility(api, policyForScope) {
     const patched = async function (...args) {
       const set = await originalResolve.apply(this, args)
       const agent = args[0]?.agent
-      const disabled = policyForScope(agent)?.disabledTools
+      const policy = policyForScope(agent)
+      const unavailable = unavailableMcpTools(api.view?.(agent))
+      const disabled = [...(policy?.disabledTools ?? []), ...(policy?.unavailableTools ?? []), ...unavailable]
       return disabled?.length ? filteredStepToolSet(set, new Set(disabled)) : set
     }
     patched[stepFilterMark] = true
@@ -121,7 +140,9 @@ export function applyScopedToolVisibility(api, policyForScope) {
   const original = api.view
   function view(scope) {
     const result = original.call(this, scope)
-    const denied = policyForScope(scope)?.disabledTools
+    const policy = policyForScope(scope)
+    const unavailable = unavailableMcpTools(result)
+    const denied = [...(policy?.disabledTools ?? []), ...(policy?.unavailableTools ?? []), ...unavailable]
     if (!denied?.length) return result
     for (const name of denied) {
       result.visible.delete(name)
@@ -195,6 +216,7 @@ export async function inspectPreset(ctx, scope, cwd, model) {
   const api = ctx.tools
   const legacy = typeof api.definitions === 'function'
   const defaults = readDefinitions(api, scope)
+  const requestableNames = new Set(defaults.filter(tool => mcpToolIsMountable(api, scope, tool)).map(tool => tool.name))
   const root = legacy ? api.selectExecutor(scope) : api.selectRoot(scope)
   const ptcSection = root.sections?.find(section => section.name === 'tools:sdk')
   const ptc = !!ptcSection || typeof root.renderSdk === 'function'
@@ -202,14 +224,14 @@ export async function inspectPreset(ctx, scope, cwd, model) {
     .find(tool => tool.name === 'run_code') : undefined
   const supportsSkills = defaults.some(tool => tool.name === 'skill')
   const skills = supportsSkills ? await ctx.skills.list({ scope, cwd }) : []
-  return { legacy, defaults, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
+  return { legacy, defaults, requestableNames, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
 }
 
 export async function preview(ctx, facts, policy, globalDefinitions, declarations) {
-  const { legacy, defaults, ptcSection, ptc, runCode, skills, supportsSkills, scope, model } = facts
+  const { legacy, defaults, requestableNames = new Set(defaults.map(tool => tool.name)), ptcSection, ptc, runCode, skills, supportsSkills, scope, model } = facts
   const defaultByName = new Map(defaults.map(tool => [tool.name, tool]))
   const fixed = name => reservedTools.has(name)
-  const selected = new Map(defaults.filter(tool => fixed(tool.name) || toolEnabled(policy, tool.name, true)).map(tool => [tool.name, tool]))
+  const selected = new Map(defaults.filter(tool => requestableNames.has(tool.name) && (fixed(tool.name) || toolEnabled(policy, tool.name, true))).map(tool => [tool.name, tool]))
   const exposed = [...selected.values()].filter(tool => !tool.deferLoading)
   const map = new Map(exposed.map(tool => [tool.name, tool]))
   const legacySet = { view: key => key === scope ? map : new Map() }
@@ -224,11 +246,14 @@ export async function preview(ctx, facts, policy, globalDefinitions, declaration
     if (tools.has(tool.name)) continue
     const group = groupForDefinition(tool)
     groups.set(tool.name, group)
-    const available = defaultByName.has(tool.name)
+    const inPreset = defaultByName.has(tool.name)
+    const available = inPreset && requestableNames.has(tool.name)
     tools.set(tool.name, {
       name: tool.name, description: tool.description, group, source: labelForTool(tool.name, group, tool),
-      available, defaultEnabled: available, enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
-      reason: available ? undefined : '当前预设无法单独挂载此工具',
+      available, defaultEnabled: available, enabled: available && selected.has(tool.name), fixed: available && fixed(tool.name),
+      reason: available ? undefined : inPreset && group === 'mcp'
+        ? '受 DSH 门控或延迟暴露影响，无法保证开关与请求声明一致'
+        : '当前预设无法单独挂载此工具',
       tokens: estimateTextTokens(JSON.stringify(projected(tool))) + 4,
     })
   }

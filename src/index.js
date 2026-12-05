@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { openPolicyStore } from './policy.js'
-import { applyScopedToolVisibility, applySkillVisibility, groupForDefinition, inspectPreset, isWorkspaceSkill, preview, readDefinitions, textOf } from './host.js'
+import { applyScopedToolVisibility, applySkillVisibility, groupForDefinition, inspectPreset, isWorkspaceSkill, mcpToolIsMountable, preview, readDefinitions, textOf } from './host.js'
 import { quoteMonthly } from './pricing.js'
 import { formatBudget, readInitial, sdkDeclarations } from './accounting.js'
 import { importSkill, searchSkills } from './discovery.js'
@@ -63,6 +63,7 @@ export async function apply(ctx) {
   const recordsDir = join(home, 'capability-manager-first-requests')
   const settingRestrictions = new WeakMap()
   const removedOnDispose = new Set()
+  let toolRegistryRevision = 0
   const refreshSkillMethods = applySkillVisibility(ctx.skills, scope => policies.get(scope))
   const restoreToolView = applyScopedToolVisibility(ctx.tools, scope => policies.get(scope))
   ctx.effect(() => () => {
@@ -70,6 +71,7 @@ export async function apply(ctx) {
     restoreToolView()
     for (const dispose of removedOnDispose) dispose()
   }, 'capability-manager.runtime')
+  ctx.on('tools/change', () => { toolRegistryRevision++ })
 
   function bind(agent) {
     const presetId = ctx.agentPresets.composedPreset(agent.ctx)
@@ -84,8 +86,9 @@ export async function apply(ctx) {
     }
     const policy = store.get(presetId)
     const availableTools = readDefinitions(ctx.tools, agent)
+    const unavailableTools = availableTools.filter(tool => groupForDefinition(tool) === 'mcp' && !mcpToolIsMountable(ctx.tools, agent, tool)).map(tool => tool.name)
     const names = ctx.tools.view?.(agent)?.restrictableNames ?? new Set(availableTools.map(tool => tool.name))
-    const deny = policy.disabledTools.filter(tool => names.has(tool))
+    const deny = [...new Set([...policy.disabledTools, ...unavailableTools])].filter(tool => names.has(tool))
     if (deny.length) {
       const releaseMask = agent.ctx.tools.restrict({ deny })
       const dispose = () => {
@@ -97,6 +100,7 @@ export async function apply(ctx) {
     }
     policies.set(agent, {
       ...policy,
+      unavailableTools,
       supportsSkills: availableTools.some(tool => tool.name === 'skill') && !policy.disabledTools.includes('skill'),
     })
   }
@@ -197,7 +201,7 @@ export async function apply(ctx) {
     const preset = presets.find(row => row.id === presetId)
     if (body.presetId && !preset) throw makeError('所选 Agent 预设不存在')
     const policy = store.get(presetId)
-    const shell = { presets, presetId, workspaces, workspaceId, policy }
+    const shell = { presets, presetId, workspaces, workspaceId, policy, toolRegistryRevision }
     const emptyBudget = { count: 0, capability: 0, total: 0, breakdown: [] }
     if (!preset?.available) {
       if (save) throw makeError(preset?.reason ?? '当前没有可用的 Agent 预设')
@@ -286,6 +290,7 @@ export async function apply(ctx) {
       let body
       try { body = JSON.parse(data) } catch { throw makeError('无效的 JSON 请求') }
       if (!body || typeof body !== 'object') throw makeError('无效的请求数据')
+      if (body.action === 'catalog-revision') return Response.json({ revision: toolRegistryRevision })
       if (body.action === 'state' || body.action === 'save') return Response.json(await state(body, body.action === 'save'))
       if (body.action === 'plugin-version') return Response.json(await pluginVersion())
       if (body.action === 'search') return Response.json({ results: await searchSkills(body.source, body.query) })
