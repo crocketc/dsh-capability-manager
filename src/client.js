@@ -434,9 +434,18 @@ function apply(ctx) {
     const delta = value => `${value > 0 ? '+' : ''}${n(value)}`
     const tokenSum = keys => (visibleBudget?.breakdown || []).reduce((total, row) => total + (keys.includes(row.key) ? row.tokens : 0), 0)
     const actualCounts = visibleBudget?.categoryCounts
-    const categoryCounts = actualCounts || data.budget?.categoryCounts || { tool: 0, mcp: 0, skill: 0 }
-    const actualCategoryCountsMissing = showActual && data.actual && (!actualCounts ||
-      Number(actualCounts.tool || 0) + Number(actualCounts.mcp || 0) + Number(actualCounts.skill || 0) === 0) && (visibleBudget?.count > 0)
+    const hasRunCodeBreakdown = (visibleBudget?.breakdown || []).some(row => row.key === 'run-code' && row.tokens > 0)
+    const actualCategoryCounts = actualCounts ? {
+      tool: Math.max(0, Number(actualCounts.tool || 0) - (actualCounts.runCode == null && hasRunCodeBreakdown ? 1 : 0)),
+      mcp: Number(actualCounts.mcp || 0),
+      skill: Number(actualCounts.skill || 0),
+      runCode: Number(actualCounts.runCode ?? Number(hasRunCodeBreakdown)),
+    } : hasRunCodeBreakdown ? { tool: 0, mcp: 0, skill: 0, runCode: 1 } : undefined
+    const categoryCounts = actualCategoryCounts || data.budget?.categoryCounts || { tool: 0, mcp: 0, skill: 0, runCode: 0 }
+    const actualCategoryCountsMissing = showActual && data.actual && (!actualCategoryCounts ||
+      Number(actualCategoryCounts.tool || 0) + Number(actualCategoryCounts.mcp || 0)
+        + Number(actualCategoryCounts.skill || 0) + Number(actualCategoryCounts.runCode || 0) === 0)
+      && (visibleBudget?.count > 0)
     const countLabel = key => actualCategoryCountsMissing ? '—' : n(categoryCounts[key])
     const fee = value => new Intl.NumberFormat('zh-CN', { style: 'decimal', minimumFractionDigits: 2, maximumFractionDigits: 4, signDisplay: 'exceptZero' }).format(value)
     const fees = data.pricing?.minimum == null ? data.pricing?.status || '暂无适用费率'
@@ -509,7 +518,7 @@ function apply(ctx) {
           title('整体统计', '月度费用按每月 1,500 次模型请求、未命中缓存的输入费率估算。'),
           h('span', null, `计价模型 ${data.pricing?.model || '—'} · DSH 默认`)),
         h('div', { className: 'dcm-metrics' },
-          metric('工具', `${countLabel('tool')} 项`, `≈ ${n(tokenSum(['builtin-tools', 'plugin-tools', 'unknown-tools', 'ptc-builtin-tools', 'ptc-plugin-tools', 'ptc-unknown-tools', 'run-code']))} tok`),
+          metric('工具', `${countLabel('tool')} 项`, `≈ ${n(tokenSum(['builtin-tools', 'plugin-tools', 'unknown-tools', 'ptc-builtin-tools', 'ptc-plugin-tools', 'ptc-unknown-tools', 'run-code']))} tok${!actualCategoryCountsMissing && categoryCounts.runCode > 0 ? ` · run_code 入口 ${n(categoryCounts.runCode)} 项` : ''}`),
           metric('MCP 工具', `${countLabel('mcp')} 项`, `≈ ${n(tokenSum(['mcp-tools', 'ptc-mcp-tools']))} tok`),
           metric('技能', `${countLabel('skill')} 项`, `≈ ${n(tokenSum(['skill-catalog', 'workspace-skill-catalog']))} tok`),
           h('div', { className: 'dcm-metric dcm-agent-summary' },
@@ -559,7 +568,7 @@ function apply(ctx) {
       h('div', { className: 'dcm-dashboard' }, summary, toolPanel, skillPanel))
 
     function metric(label, value, detail) {
-      return h('div', { className: 'dcm-metric', key: label }, h('small', null, label), h('strong', null, value), h('small', null, detail))
+      return h('article', { className: 'dcm-metric', key: label }, h('small', null, label), h('strong', null, value), h('small', null, detail))
     }
     function title(label, help) {
       return h('h2', null, label, h('button', { type: 'button', className: 'dcm-help', title: help, 'aria-label': help }, '!'))
@@ -631,7 +640,7 @@ function apply(ctx) {
 .dcm-card-title select,.dcm-card-title .dcm-button{font-size:10px;padding:3px 5px;min-width:0;max-width:110px}
 .dcm-help{margin-left:4px;border:0;border-radius:50%;height:15px;width:15px;padding:0;background:#e7edf4;color:#58697e;font-size:10px!important}
 .dcm-metrics{display:grid;flex:1;min-height:0;grid-template-columns:repeat(6,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr));gap:6px;margin:7px 0 0}
-.dcm-metric{grid-column:span 2;padding:6px 7px;border:1px solid var(--line);border-radius:8px;background:#f8fafc;min-width:0;overflow:hidden}
+.dcm-metric{grid-column:span 2;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:6px 7px;border:1px solid var(--line);border-radius:8px;background:#f8fafc;min-width:0;overflow:hidden}
 .dcm-metric:nth-child(n+4){grid-column:span 3}
 .dcm-metric small{display:block;color:var(--muted);font-size:clamp(9px,1.1vh,13px);line-height:1.2;overflow-wrap:anywhere}
 .dcm-metric strong{display:block;font-size:clamp(14px,2.4vh,24px);line-height:1.1;margin:3px 0;overflow-wrap:anywhere}
@@ -686,7 +695,7 @@ function apply(ctx) {
 .dcm-error,.dcm-notice{padding:7px 10px;margin:0 0 8px;border-radius:7px;font-size:11px}
 .dcm-error{color:#9c2f26;background:#fff0ee;border:1px solid #f0c4bf}
 .dcm-notice{color:#24623c;background:#effaf2;border:1px solid #c7e7ce}
-@media(max-width:850px){.dcm{padding:12px}.dcm-head{align-items:stretch;flex-direction:column;gap:7px}.dcm-heading-main{justify-content:space-between;gap:14px;flex-wrap:wrap}.dcm-heading-tools{justify-content:flex-end;flex-wrap:wrap}.dcm-controls{justify-content:flex-start}.dcm-dashboard{display:flex;flex-direction:column;min-height:0}.dcm-summary{grid-template-columns:1fr}.dcm-summary>.dcm-card{min-height:140px}.dcm-injection{min-height:175px;contain:none}.dcm-metrics{grid-template-columns:repeat(6,minmax(0,1fr));grid-template-rows:repeat(2,minmax(64px,auto))}.dcm-metric{grid-column:span 2}.dcm-metric:nth-child(n+4){grid-column:span 3}.dcm-list{height:42vh;min-height:240px;flex:none}}
+@media(max-width:850px){.dcm{padding:12px}.dcm-head{align-items:stretch;flex-direction:column;gap:7px}.dcm-heading-main{justify-content:space-between;gap:14px;flex-wrap:wrap}.dcm-heading-tools{justify-content:flex-end;flex-wrap:wrap}.dcm-controls{justify-content:flex-start}.dcm-dashboard{display:flex;flex-direction:column;min-height:0}.dcm-summary{grid-template-columns:1fr}.dcm-summary>.dcm-card{min-height:140px}.dcm-summary>.dcm-card:first-child{min-height:190px}.dcm-injection{min-height:175px;contain:none}.dcm-metrics{grid-template-columns:repeat(6,minmax(0,1fr));grid-template-rows:repeat(2,minmax(64px,auto))}.dcm-metric{grid-column:span 2}.dcm-metric:nth-child(n+4){grid-column:span 3}.dcm-list{height:42vh;min-height:240px;flex:none}}
 @container (max-width:640px){.dcm-dashboard{display:flex;flex-direction:column}.dcm-summary{grid-template-columns:1fr}.dcm-list{min-height:230px;flex:none}.dcm-breakdown{gap:0 8px}}
 `)
   }

@@ -82,14 +82,62 @@ test('reads only a settled initial header, tags provenance, and formats additive
   assert.ok(result.measured.prompt.toolPromptTokens > 0);
   assert.ok(result.workspaceSkillCatalogTokens > 0);
   assert.equal(result.measured.totals.providerUsageInputTokens, 777);
-  const budget = formatBudget(result, 3);
-  assert.equal(budget.count, 3);
+  const budget = formatBudget(result, result.count);
+  assert.equal(budget.count, 2);
   assert.equal(budget.capability, result.measured.totals.agentCapabilityTokens);
   assert.equal(budget.total, result.measured.totals.estimatedTotalTokens);
-  assert.deepEqual(budget.categoryCounts, { tool: 1, mcp: 0, skill: 1 });
+  assert.deepEqual(budget.categoryCounts, { tool: 0, mcp: 0, skill: 1, runCode: 1 });
   assert.ok(budget.breakdown.some(item => item.key === 'run-code'));
   assert.ok(budget.breakdown.some(item => item.key === 'ptc-shared'));
   assert.equal(budget.breakdown.reduce((sum, row) => sum + row.tokens, 0), budget.total);
+});
+
+test('counts actual PTC declarations by unique capability and keeps run_code separate', () => {
+  const sdkText = [
+    'interface ToolArgsMap {',
+    '  bash: { command: string };',
+    '  mcp__docs__search: { query: string };',
+    '}',
+    '',
+    'interface ToolOutputMap {',
+    '  bash: { ok: boolean };',
+    '  mcp__docs__search: { documents: string[] };',
+    '}',
+    '',
+    'type ToolName = keyof ToolOutputMap',
+  ].join('\n');
+  const events = [
+    { type: 'step/start', seq: 0, data: { turn: 0, step: 0 } },
+    { type: 'user/message', seq: 1, surfaceOp: 'append', data: {
+      source: { kind: 'skill-catalog', entries: [
+        { name: 'release', description: 'Release checks.' },
+        { name: 'review', description: 'Review changes.' },
+      ] },
+      content: [{ type: 'text', text: 'release and review' }],
+    } },
+    { type: 'system/message', seq: 2, surfaceOp: 'append', data: {
+      message: {
+        content: [{ type: 'text', text: sdkText }],
+        source: { kind: 'system-prompt', sections: [{ name: 'tools:sdk', order: 0, state: 'active', contentIndex: 0 }] },
+      },
+    } },
+    { type: 'request/header', seq: 3, data: { reason: 'initial', header: { tools: [
+      { name: 'run_code', description: 'Execute code', parameters: { type: 'object' } },
+    ] } } },
+    { type: 'assistant/message', seq: 4, surfaceOp: 'append', data: {
+      turn: 0, step: 0, usage: { inputTokens: 999 },
+    } },
+  ];
+  const result = readInitial(events, { groupByName: new Map([
+    ['run_code', 'builtin'], ['bash', 'builtin'], ['mcp__docs__search', 'mcp'],
+  ]) });
+
+  assert.equal(result.count, 5);
+  assert.deepEqual(result.categoryCounts, { tool: 1, mcp: 1, skill: 2, runCode: 1 });
+  assert.equal(result.categoryCounts.tool + result.categoryCounts.mcp + result.categoryCounts.skill + result.categoryCounts.runCode, result.count);
+  assert.equal(result.measured.toolRows.filter(row => row.name === 'mcp__docs__search').length, 1,
+    'the same SDK tool in the args and output maps counts once');
+  assert.equal(result.measured.totals.providerUsageInputTokens, 999, 'provider usage remains separate from estimated counts');
 });
 
 test('returns no record until the initial request has a matching assistant settlement', () => {

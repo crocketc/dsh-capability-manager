@@ -22,7 +22,11 @@ async function runtime(t) {
       { name: 'read', description: 'Read a file', parameters: {} },
       { name: 'observe', description: 'Observe context', parameters: {}, source: { kind: 'plugin', plugin: 'context-tools' } },
     ]],
-    ['ptc', [{ name: 'bash', description: 'Run a command', parameters: {} }]],
+    ['ptc', [
+      { name: 'run_code', description: 'Execute code', parameters: { type: 'object' } },
+      { name: 'bash', description: 'Run a command', parameters: {} },
+      { name: 'mcp__docs__search', description: 'Search docs', parameters: {} },
+    ]],
     ['minimal', [{ name: 'todo_write', description: 'Update tasks', parameters: {} }]],
     ['cordis', [
       { name: 'mcp__docs__search', description: 'Search docs', parameters: {} },
@@ -43,6 +47,14 @@ async function runtime(t) {
       ...(tool.name === 'mcp__gated__snapshot' ? { when: () => false } : {}),
     }])))
   }
+  const sdkText = tools => {
+    const entries = tools.map(tool => `  ${tool.name}: { value: string };\n`).join('')
+    return [
+      'interface ToolArgsMap {\n' + entries + '}',
+      'interface ToolOutputMap {\n' + entries + '}',
+      'type ToolName = keyof ToolOutputMap',
+    ].join('\n\n')
+  }
   const ctx = {
     tools: {
       getAll(scope) { return scope ? definitions.get(scope.id) ?? [] : [...definitions.values()].flat().concat(internalOnly) },
@@ -50,7 +62,11 @@ async function runtime(t) {
         const tools = scope ? definitions.get(scope.id) ?? [] : [...definitions.values()].flat()
         return { visible: new Map(tools.map(tool => [tool.name, tool])), registrations: registrations.get(scope?.id) ?? new Map() }
       },
-      selectRoot() { return { sections: [] } },
+      selectRoot(scope) {
+        return scope?.id === 'ptc'
+          ? { sections: [{ name: 'tools:sdk', text: tools => sdkText(tools) }] }
+          : { sections: [] }
+      },
     },
     skills: { list: async () => [] },
     agentPresets: {
@@ -66,8 +82,11 @@ async function runtime(t) {
     on: (event, handler) => handlers.set(event, handler),
     effect: create => create(),
     systemPrompt: {
-      async assemble({ toolStep }) {
-        return { sections: [], contexts: [], variables: {}, tools: toolStep.declarations }
+      async assemble({ scope, toolStep }) {
+        const sections = scope.id === 'ptc'
+          ? [{ name: 'tools:sdk', text: sdkText(definitions.get('ptc').filter(tool => tool.name !== 'run_code' && toolStep.declares(tool))), interpolate: false }]
+          : []
+        return { sections, contexts: [], variables: {}, tools: toolStep.declarations }
       },
     },
   }
@@ -158,6 +177,21 @@ test('the MCP catalog exposes individual stable schemas and excludes gated or de
   assert.equal(byName.get('mcp__deferred__search').available, false)
   assert.equal(byName.get('mcp__deferred__search').enabled, false)
   assert.equal(state.budget.categoryCounts.mcp, 2)
+})
+
+test('PTC budgets count unique SDK tools separately from the fixed run_code request entry', async t => {
+  const { post } = await runtime(t)
+  const initial = await (await post({ action: 'state', presetId: 'ptc' })).json()
+  assert.equal(initial.budget.count, 3)
+  assert.deepEqual(initial.budget.categoryCounts, { tool: 1, mcp: 1, skill: 0, runCode: 1 })
+
+  const disabled = await (await post({ action: 'state', presetId: 'ptc', draft: {
+    disabledTools: ['bash', 'mcp__docs__search'], enabledTools: [], disabledSkills: [], enabledSkills: [],
+  } })).json()
+  assert.equal(disabled.budget.count, 1, 'only run_code remains in the actual request after both SDK tools are turned off')
+  assert.deepEqual(disabled.budget.categoryCounts, { tool: 0, mcp: 0, skill: 0, runCode: 1 })
+  assert.ok(disabled.budget.breakdown.some(row => row.key === 'run-code'))
+  assert.equal(disabled.budget.breakdown.some(row => row.key.startsWith('ptc-') && row.key !== 'ptc-shared' && row.tokens > 0), false)
 })
 
 test('the MCP catalog revision and rows refresh after DSH registry changes', async t => {

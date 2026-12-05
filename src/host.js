@@ -1,6 +1,6 @@
 import { estimateTextTokens, measureInitialRequest } from './measurement.js'
 import { reservedTools, skillEnabled, toolEnabled } from './policy.js'
-import { excludedRuntimeSection } from './accounting.js'
+import { countRequestCapabilities, excludedRuntimeSection } from './accounting.js'
 
 const builtinTools = new Set((
   'bash pwsh shell fs read write edit apply_patch glob grep ls list_files read_file write_file edit_file ' +
@@ -313,9 +313,10 @@ export async function preview(ctx, facts, policy, globalDefinitions, declaration
   measured.prompt.workspaceSkillCatalogTokens = estimateTextTokens(visibleSkills.filter(skill => skill.workspace)
     .map(skill => skill.line.trimEnd()).join('\n'))
   for (const row of measured.toolRows) if (tools.has(row.name)) tools.get(row.name).tokens = row.tokens
+  const { count, categoryCounts } = countRequestCapabilities(measured.toolRows, visibleSkills.length)
   return {
     measured, tools: [...tools.values()], groups,
     skills: skillRows.map(({ line, modelInvocable, workspace, ...row }) => row), supportsSkills,
-    count: selected.size + Number(Boolean(runCode) && !selected.has('run_code')) + skillRows.filter(skill => skill.enabled).length,
+    count, categoryCounts,
   }
 }

@@ -15,7 +15,7 @@ function contextFor(definitions, skills = discoveredSkills) {
     },
     skills: { list: async () => skills },
     systemPrompt: {
-      assemble: async () => ({ sections: [], contexts: [], tools: [], variables: {} }),
+      assemble: async ({ toolStep }) => ({ sections: [], contexts: [], tools: toolStep.declarations, variables: {} }),
     },
   }
 }
@@ -46,12 +46,23 @@ test('a skill-capable preset lists enabled catalog entries and omits disabled on
   assert.equal(result.supportsSkills, true)
   assert.deepEqual(result.skills.map(skill => skill.name), ['release-checklist'])
   assert.ok(result.measured.prompt.skillCatalogTokens > 0)
+  assert.equal(result.count, 3, 'the request count includes its tool schemas and one injected skill-catalog row')
+  assert.deepEqual(result.categoryCounts, { tool: 1, mcp: 0, skill: 1, runCode: 1 })
 
   const disabled = await preview(ctx, facts, {
     disabledTools: [], enabledTools: [], disabledSkills: ['release-checklist'], enabledSkills: [], importedSkills: [],
   }, [], sdkDeclarations)
   assert.equal(disabled.skills[0].enabled, false)
   assert.equal(disabled.measured.prompt.skillCatalogTokens, 0)
+  assert.equal(disabled.count, 2, 'a disabled skill is absent from the request capability count')
+  assert.deepEqual(disabled.categoryCounts, { tool: 1, mcp: 0, skill: 0, runCode: 1 })
+
+  const skillToolOff = await preview(ctx, facts, {
+    disabledTools: ['skill'], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [],
+  }, [], sdkDeclarations)
+  assert.equal(skillToolOff.measured.prompt.skillCatalogTokens, 0)
+  assert.equal(skillToolOff.count, 1, 'only the fixed run_code entry remains when the skill tool and catalog are absent')
+  assert.deepEqual(skillToolOff.categoryCounts, { tool: 0, mcp: 0, skill: 0, runCode: 1 })
 })
 
 test('a disabled skill cannot be retrieved through either registry-backed loading path', async () => {

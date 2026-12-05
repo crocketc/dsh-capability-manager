@@ -44,15 +44,6 @@ function validatedPolicy(draft, saved, tools, skills) {
   return { ...clean, importedSkills: saved.importedSkills }
 }
 
-function categoryCountsFor(snapshot) {
-  const enabledTools = snapshot.tools.filter(row => row.enabled);
-  return {
-    tool: enabledTools.filter(row => row.group !== 'mcp').length,
-    mcp: enabledTools.filter(row => row.group === 'mcp').length,
-    skill: snapshot.skills.filter(row => row.enabled).length,
-  };
-}
-
 export async function apply(ctx) {
   const home = globalHome()
   const store = await openPolicyStore(join(home, 'dsh-capability-manager.json'))
@@ -202,7 +193,7 @@ export async function apply(ctx) {
     if (body.presetId && !preset) throw makeError('所选 Agent 预设不存在')
     const policy = store.get(presetId)
     const shell = { presets, presetId, workspaces, workspaceId, policy, toolRegistryRevision }
-    const emptyBudget = { count: 0, capability: 0, total: 0, breakdown: [] }
+    const emptyBudget = { count: 0, categoryCounts: { tool: 0, mcp: 0, skill: 0, runCode: 0 }, capability: 0, total: 0, breakdown: [] }
     if (!preset?.available) {
       if (save) throw makeError(preset?.reason ?? '当前没有可用的 Agent 预设')
       return { ...shell, tools: [], skills: [], budget: emptyBudget, savedBudget: emptyBudget,
@@ -232,8 +223,8 @@ export async function apply(ctx) {
       if (save && !body.draft) throw makeError('缺少待保存的预设开关')
       const current = body.draft ? await preview(ctx, facts, draft, args, sdkDeclarations) : baseline
       if (save) await store.save(presetId, draft)
-      const budget = formatBudget({ ...current.measured, categoryCounts: categoryCountsFor(current) }, current.count)
-      const savedBudget = save ? budget : formatBudget({ ...baseline.measured, categoryCounts: categoryCountsFor(baseline) }, baseline.count)
+      const budget = formatBudget({ ...current.measured, categoryCounts: current.categoryCounts }, current.count)
+      const savedBudget = save ? budget : formatBudget({ ...baseline.measured, categoryCounts: baseline.categoryCounts }, baseline.count)
       let pricing
       try {
         const present = !!model && ctx.llm.listProviders().some(provider => provider.id === model.provider)

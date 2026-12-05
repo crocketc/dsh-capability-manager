@@ -20,6 +20,23 @@ function groupFor(name, groupByName) {
   return 'unknown';
 }
 
+/** Count unique capabilities from the model-visible request rows. */
+export function countRequestCapabilities(toolRows, skillCount = 0) {
+  const categoryCounts = { tool: 0, mcp: 0, skill: skillCount, runCode: 0 };
+  const seen = new Set();
+  for (const row of toolRows ?? []) {
+    if (!row?.name || seen.has(row.name)) continue;
+    seen.add(row.name);
+    if (row.mode === 'run-code' || row.name === 'run_code') categoryCounts.runCode++;
+    else if (row.source === 'mcp') categoryCounts.mcp++;
+    else categoryCounts.tool++;
+  }
+  return {
+    count: categoryCounts.tool + categoryCounts.mcp + categoryCounts.skill + categoryCounts.runCode,
+    categoryCounts,
+  };
+}
+
 function topLevelFields(body, offset, groupByName) {
   const fields = [];
   const pattern = /^  (?:"((?:[^"\\]|\\.)*)"|([A-Za-z_$][\w$]*)):\s/gm;
@@ -280,14 +297,7 @@ export function readInitial(recordEvents, context = {}) {
     ...(providerUsage === undefined ? {} : { providerUsage }),
   });
   measured.prompt.workspaceSkillCatalogTokens += workspaceSkillCatalogTokens;
-  const toolCounts = { tool: 0, mcp: 0 };
-  const seenToolNames = new Set();
-  for (const tool of measured.toolRows) {
-    if (seenToolNames.has(tool.name)) continue;
-    seenToolNames.add(tool.name);
-    if (tool.source === 'mcp') toolCounts.mcp++;
-    else toolCounts.tool++;
-  }
+  const { count, categoryCounts } = countRequestCapabilities(measured.toolRows, skillCount);
 
   return {
     ...(context.presetId === undefined ? {} : { presetId: context.presetId }),
@@ -300,8 +310,8 @@ export function readInitial(recordEvents, context = {}) {
       ...(typeof route.model === 'string' ? { model: route.model } : {}),
     },
     measured,
-    count: measured.toolRows.length + skillCount,
-    categoryCounts: { ...toolCounts, skill: skillCount },
+    count,
+    categoryCounts,
     ...(workspaceSkillCatalogTokens > 0 ? { workspaceSkillCatalogTokens } : {}),
   };
 }
@@ -339,7 +349,7 @@ export function formatBudget(measuredInput, count) {
   ];
   return {
     count,
-    categoryCounts: measuredInput?.categoryCounts ?? { tool: 0, mcp: 0, skill: 0 },
+    categoryCounts: measuredInput?.categoryCounts ?? { tool: 0, mcp: 0, skill: 0, runCode: 0 },
     capability,
     total,
     breakdown: rows.filter(([, , tokens]) => tokens > 0).map(([key, label, tokens]) => ({ key, label, tokens })),
