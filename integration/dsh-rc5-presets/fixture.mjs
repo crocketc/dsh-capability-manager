@@ -63,6 +63,7 @@ const transportOnly = [
 let ctx
 const handles = []
 const policies = new Map()
+const expectedExecutions = []
 try {
   ctx = await boot('fixture', config, [...basePatch, ...webPatch, ...transportOnly, ...presets], undefined, pathToFileURL(here + '/').href)
   assert.ok(ctx.agentPresets, 'the rc.5 preset registry plugin is mounted')
@@ -88,15 +89,37 @@ try {
       policies.set(agent, { disabledTools: ['fixture_disabled'] })
       const toolSet = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })
       try {
+        assert.ok(ctx.tools.executable('fixture_enabled', agent, toolSet), `${presetId}: ON tool resolves at the execution lookup`)
+        assert.equal(ctx.tools.executable('fixture_disabled', agent, toolSet), undefined, `${presetId}: OFF tool is unavailable at the execution lookup`)
         const assembly = await ctx.systemPrompt.assemble({ scope: agent, toolSet })
+        const execute = (name, args = {}) => ctx.tools.execute({
+          calls: [{ id: `fixture-${presetId}-${name}-${randomUUID()}`, name, arguments: JSON.stringify(args) }],
+          signal: new AbortController().signal,
+          agent,
+          toolSet,
+        })
         if (presetId === 'ptc') {
           assert.deepEqual(assembly.tools.map(tool => tool.name), ['run_code'], `${presetId}: request transports tool calls through run_code`)
           const sdk = assembly.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
           assert.ok(sdk.includes('fixture_enabled'), `${presetId}: PTC SDK declares the enabled tool`)
           assert.ok(!sdk.includes('fixture_disabled'), `${presetId}: PTC SDK omits the disabled tool`)
+          const enabled = await execute('run_code', { code: 'return await tools.fixture_enabled({})', description: 'Call enabled fixture tool' })
+          assert.equal(enabled.results[0].result.isError, false, `${presetId}: actual PTC executor runs the ON tool via run_code`)
+          expectedExecutions.push('fixture_enabled')
+          assert.deepEqual(globalThis.__dshPresetFixtureCalls, expectedExecutions, `${presetId}: only the ON PTC binding reached its tool body`)
+          const disabled = await execute('run_code', { code: 'return await tools.fixture_disabled({})', description: 'Attempt disabled fixture tool' })
+          assert.equal(disabled.results[0].result.isError, true, `${presetId}: actual PTC executor rejects an OFF SDK binding`)
+          assert.deepEqual(globalThis.__dshPresetFixtureCalls, expectedExecutions, `${presetId}: the OFF PTC binding never reached its tool body`)
         } else {
           assert.ok(assembly.tools.some(tool => tool.name === 'fixture_enabled'), `${presetId}: request declares the enabled tool`)
           assert.ok(!assembly.tools.some(tool => tool.name === 'fixture_disabled'), `${presetId}: request omits the disabled tool`)
+          const enabled = await execute('fixture_enabled')
+          assert.equal(enabled.results[0].result.isError, false, `${presetId}: actual native executor runs the ON tool`)
+          expectedExecutions.push('fixture_enabled')
+          assert.deepEqual(globalThis.__dshPresetFixtureCalls, expectedExecutions, `${presetId}: only the ON native tool reached its body`)
+          const disabled = await execute('fixture_disabled')
+          assert.equal(disabled.results[0].result.isError, true, `${presetId}: actual native executor denies the OFF tool`)
+          assert.deepEqual(globalThis.__dshPresetFixtureCalls, expectedExecutions, `${presetId}: the OFF native tool never reached its body`)
         }
       } finally {
         toolSet.dispose()
@@ -105,7 +128,7 @@ try {
   } finally {
     restore()
   }
-  console.log('rc.5 real preset Agent request composition passed for:', ids.join(', '))
+  console.log('rc.5 real preset Agent request + execution composition passed for:', ids.join(', '))
 } finally {
   for (const handle of handles.reverse()) await handle.dispose()
   await ctx?.fiber.dispose()
