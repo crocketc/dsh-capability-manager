@@ -11,14 +11,16 @@ npm ci --prefix integration/dsh-rc5-presets
 npm run --prefix integration/dsh-rc5-presets verify
 ```
 
-The package pins `@deepseek-ai/dsh-app-boot`, `dsh-base`, `dsh-web-app`, `dsh-agent-preset`, and `dsh-agent-preset-registry` to `0.2.2-rc.5` (and Cordis to `4.1.0`). The fixture calls the shipped `boot()` API with a temporary `cordis.yml`; it does not emulate the registry or instantiate Agent scopes directly.
+The package pins `@deepseek-ai/dsh-app-boot`, `dsh-base`, `dsh-web-app`, `dsh-agent-preset`, `dsh-agent-preset-registry`, and `dsh-llm` to `0.2.2-rc.5` (and Cordis to `4.1.0`). The fixture calls the shipped `boot()` API with a temporary `cordis.yml`; it does not emulate the registry or instantiate Agent scopes directly.
 
 ## What is composed and tested
 
 - The fixture loads the actual `dsh-base/cordis.patch.yml`, `dsh-web-app/cordis.patch.yml`, and each shipped `dsh-web-app/presets/{standard,ptc,minimal,cordis}.patch.yml`.
 - It adds one deterministic `fixture-tools` plugin to each published preset's existing `config.plugins` list. It also inserts one `custom` preset declaration into the actual registry. The published plugin rows and their settings remain intact; the test tools are an additive fixture overlay.
 - The real registry lists and mounts `standard`, `ptc`, `minimal`, `cordis`, and `custom`. `ctx.agents.create()` constructs each Agent, and `ctx.agentPresets.composedPreset(agent.ctx)` confirms which registry composition that Agent joined.
-- The fixture applies production `applyScopedToolVisibility` to disable `fixture_disabled`, then runs the actual `ctx.tools.resolve()` and `ctx.systemPrompt.assemble()` seams. It checks that ON is declared and OFF omitted. PTC is checked through its actual `run_code` transport and generated `tools:sdk` section.
+- A deterministic mock `LlmAdapter` is registered through the public `ctx.llm.registerAdapter()` API. Each Agent receives two `followup()` messages and is awaited with `whenIdle()`. The adapter captures detached copies of the actual request's provider, model, messages, and tool schemas, then returns a fixed text/stop response. The fixture asserts exactly one tool-bearing Agent request per followup for all five preset compositions (10 requests total). The DSH session-title plugin also makes a separate tool-less auxiliary model call; it is captured, but does not count as an Agent request.
+- For `standard`, `minimal`, `cordis`, and `custom`, each captured Agent request declares `fixture_enabled` and omits `fixture_disabled`. For `ptc`, each request exposes only `run_code`, and its actual request messages include the enabled PTC SDK binding while omitting the disabled binding.
+- The fixture also applies production `applyScopedToolVisibility` to disable `fixture_disabled`, then directly runs `ctx.tools.resolve()` and `ctx.systemPrompt.assemble()` as independent seam checks. It checks the same ON/OFF declaration behavior there.
 - For `standard`, `minimal`, `cordis`, and `custom`, the fixture checks `ctx.tools.executable()` and calls `ctx.tools.execute()` through the Host Loader's native executor. ON reaches the registered tool body; OFF returns an error and never reaches it.
 - For `ptc`, the fixture checks the same executable lookup, then uses the actual scoped PTC executor and Node runtime through `ctx.tools.execute({ name: 'run_code' })`. The ON SDK binding reaches the tool body; attempting the omitted OFF binding fails and never reaches it.
 
@@ -26,6 +28,6 @@ The package pins `@deepseek-ai/dsh-app-boot`, `dsh-base`, `dsh-web-app`, `dsh-ag
 
 The real Web App patch normally expects a running web host. This fixture does not start the HTTP transport, so it applies one additional test-only overlay disabling exactly `webserver`, `web-runtime`, and `connection`. All other base and Web App plugins load normally; the original four preset declarations and all their plugin rows remain mounted. The Host Loader reports nine Web-only entries as pending because their services are absent. Those pending services are unrelated to preset registry composition, tool resolution, prompt assembly, or the native/PTC tool execution paths checked here.
 
-The fixture writes its temporary profile and helper plugin under its own package directory so Node resolves the pinned `node_modules` exactly as the Host Loader expects. It removes the temporary profile and session workspace after the run.
+The fixture writes its temporary profile and helper plugin under its own package directory so Node resolves the pinned `node_modules` exactly as the Host Loader expects. It removes the temporary profile and session workspace after the run and releases the mock adapter registration.
 
 The actual Agent session uses a separate workspace under the operating system's temporary directory. This avoids Windows ACL grant failures seen when the PTC sandbox tries to prepare a `workspace-write` grant for a repository checkout path. The fixture still exercises the real PTC executor with the DSH sandbox policy active; it does not validate ACL provisioning for arbitrary user workspaces.

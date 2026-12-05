@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { boot, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
+import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { applyScopedToolVisibility } from '../../src/host.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -63,11 +64,48 @@ const transportOnly = [
   { id: 'connection', disabled: true },
 ]
 let ctx
+let disposeAdapter
 const handles = []
+const capturedRequests = []
 const policies = new Map()
 const expectedExecutions = []
+let expectedAgentRequests = 0
+
+class FixtureAdapter extends LlmAdapter {
+  async *stream(options) {
+    capturedRequests.push({
+      provider: options.provider,
+      model: options.model,
+      messages: structuredClone(options.messages),
+      tools: structuredClone(options.tools ?? []),
+    })
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text: 'ok' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
+function assertCapturedRequest(presetId, request, turn) {
+  assert.equal(request.provider, 'fixture', `${presetId} turn ${turn}: provider route is captured`)
+  assert.equal(request.model, 'fixture', `${presetId} turn ${turn}: selected model is captured`)
+  const names = request.tools.map(tool => tool.name)
+  if (presetId === 'ptc') {
+    assert.deepEqual(names, ['run_code'], `${presetId} turn ${turn}: the actual request exposes only run_code`)
+    const messageText = JSON.stringify(request.messages)
+    assert.ok(messageText.includes('fixture_enabled'), `${presetId} turn ${turn}: actual request messages declare the enabled PTC SDK binding`)
+    assert.ok(!messageText.includes('fixture_disabled'), `${presetId} turn ${turn}: actual request messages omit the disabled PTC SDK binding`)
+  } else {
+    assert.ok(names.includes('fixture_enabled'), `${presetId} turn ${turn}: actual request declares the enabled tool`)
+    assert.ok(!names.includes('fixture_disabled'), `${presetId} turn ${turn}: actual request omits the disabled tool`)
+  }
+}
+
+const isAgentRequest = request => request.tools.some(tool => tool.name === 'run_code' || tool.name === 'fixture_enabled')
+
 try {
   ctx = await boot('fixture', config, [...basePatch, ...webPatch, ...transportOnly, ...presets], undefined, pathToFileURL(here + '/').href)
+  disposeAdapter = ctx.llm.registerAdapter(['fixture'], new FixtureAdapter())
   assert.ok(ctx.agentPresets, 'the rc.5 preset registry plugin is mounted')
   const presetRows = await ctx.agentPresets.list()
   const ids = presetRows.map(preset => preset.id).sort()
@@ -89,6 +127,22 @@ try {
       const agent = handle.agent
       assert.equal(ctx.agentPresets.composedPreset(agent.ctx), presetId, `${presetId}: the actual Agent joined this registry composition`)
       policies.set(agent, { disabledTools: ['fixture_disabled'] })
+      const firstTurnStart = capturedRequests.length
+      agent.followup({ content: [{ type: 'text', text: `Inspect ${presetId} request composition.` }], source: { kind: 'user' } })
+      await agent.whenIdle()
+      expectedAgentRequests += 1
+      const firstTurnAgentRequests = capturedRequests.slice(firstTurnStart).filter(isAgentRequest)
+      assert.equal(firstTurnAgentRequests.length, 1, `${presetId}: first followup produces exactly one tool-bearing Agent request`)
+      assert.equal(capturedRequests.filter(isAgentRequest).length, expectedAgentRequests, `${presetId}: captured first requests reach ${expectedAgentRequests} across the preset Agents exercised so far`)
+      assertCapturedRequest(presetId, firstTurnAgentRequests[0], 1)
+      const secondTurnStart = capturedRequests.length
+      agent.followup({ content: [{ type: 'text', text: `Check ${presetId} request composition again.` }], source: { kind: 'user' } })
+      await agent.whenIdle()
+      expectedAgentRequests += 1
+      const secondTurnAgentRequests = capturedRequests.slice(secondTurnStart).filter(isAgentRequest)
+      assert.equal(secondTurnAgentRequests.length, 1, `${presetId}: second followup produces exactly one tool-bearing Agent request`)
+      assert.equal(capturedRequests.filter(isAgentRequest).length, expectedAgentRequests, `${presetId}: captured requests reach ${expectedAgentRequests} across the preset Agents exercised so far`)
+      assertCapturedRequest(presetId, secondTurnAgentRequests[0], 2)
       const toolSet = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })
       try {
         assert.ok(ctx.tools.executable('fixture_enabled', agent, toolSet), `${presetId}: ON tool resolves at the execution lookup`)
@@ -130,9 +184,12 @@ try {
   } finally {
     restore()
   }
-  console.log('rc.5 real preset Agent request + execution composition passed for:', ids.join(', '))
+  assert.equal(expectedAgentRequests, ids.length * 2, 'each of the four shipped presets and custom composition captured first and subsequent Agent requests')
+  assert.equal(capturedRequests.filter(isAgentRequest).length, ids.length * 2, 'exactly ten tool-bearing Agent requests were captured')
+  console.log(`rc.5 real preset Agent request + execution composition passed for ${ids.length} presets (${expectedAgentRequests} Agent requests):`, ids.join(', '))
 } finally {
   for (const handle of handles.reverse()) await handle.dispose()
+  disposeAdapter?.()
   await ctx?.fiber.dispose()
   await rm(workspace, { recursive: true, force: true })
   await rm(home, { recursive: true, force: true })
