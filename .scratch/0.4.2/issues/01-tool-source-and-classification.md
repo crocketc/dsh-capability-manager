@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** in-progress
+**Status:** in-progress (implementation merged; real-host capture validation pending)
 
 - [x] 目录只包含目标预设范围内的 Agent 可调用工具，排除仅供 DSH 或插件内部使用的接口。
 - [x] 来源类别区分 DSH 内置、MCP、其他插件和「其他来源」；提供者、类别、加载状态及当前请求可调用状态分别表达。
