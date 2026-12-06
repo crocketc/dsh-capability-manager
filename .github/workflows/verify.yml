@@ -30,3 +30,10 @@ jobs:
         run: npm ci --prefix integration/dsh-rc5-presets
       - name: Verify real preset request composition
         run: npm run --prefix integration/dsh-rc5-presets verify
+      - name: Verify Windows MCP session exposure and dispatch
+        run: |
+          foreach ($mode in 'off', 'lazy', 'direct') {
+            $env:DCM_WINDOWS_MCP_MODE = $mode
+            npm run --prefix integration/dsh-rc5-presets verify
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

@@ -4,9 +4,10 @@ import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { boot, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
+import { boot, loadOverlayPatches, readPluginMeta } from '@deepseek-ai/dsh-app-boot'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
-import { applyScopedToolVisibility, inspectPreset, preview } from '../../src/host.js'
+import * as capabilityManager from '../../src/index.js'
+import { inspectPreset, preview } from '../../src/host.js'
 import { sdkDeclarations } from '../../src/accounting.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -39,13 +40,13 @@ const mcpPlugin = (serverName = 'fixture_docs') => ({
   },
 })
 const windowsMode = process.env.DCM_WINDOWS_MCP_MODE
-const windowsEntry = process.env.DCM_WINDOWS_MCP_ENTRY
+const windowsEntry = windowsMode && import.meta.resolve('dsh-windows-mcp')
 const windowsSettings = { autoCheckUpdates: false, defaultGrant: windowsMode !== 'off', lazyTools: windowsMode !== 'direct' }
 const windowsNames = windowsMode === 'direct' ? ['mcp__windows__lookup', 'mcp__windows__search']
   : windowsMode === 'lazy' ? ['windows_desktop'] : []
 const windowsTools = ['mcp__windows__lookup', 'mcp__windows__search', 'windows_desktop']
 const windowsOverlay = windowsEntry ? [{ insert: [mcpPlugin('windows'), {
-  id: 'fixture-windows-mcp', name: pathToFileURL(resolve(windowsEntry)).href,
+  id: 'fixture-windows-mcp', name: windowsEntry,
 }] }] : []
 if (windowsEntry) {
   assert.ok(['off', 'lazy', 'direct'].includes(windowsMode))
@@ -110,7 +111,7 @@ let ctx
 let disposeAdapter
 const handles = []
 const capturedRequests = []
-const policies = new Map()
+const disabledTools = ['fixture_disabled', 'mcp__fixture_docs__lookup']
 const expectedExecutions = []
 let expectedAgentRequests = 0
 
@@ -125,6 +126,7 @@ class FixtureAdapter extends LlmAdapter {
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'text-delta', index: 0, text: 'ok' }
     yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+    yield { type: 'usage', usage: { inputTokens: 1234, outputTokens: 2 } }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
 }
@@ -151,29 +153,51 @@ function assertCapturedRequest(presetId, request, turn) {
 const isAgentRequest = request => request.tools.some(tool => tool.name === 'run_code' || tool.name === 'fixture_enabled' || tool.name === 'mcp__fixture_docs__search')
 
 try {
+  const meta = readPluginMeta('@crocketc/dsh-capability-manager', new URL('../../package.json', import.meta.url).href)
+  assert.equal(meta?.description?.zh, '按 Agent 预设管理工具与技能开关，查看新会话首个模型请求的上下文占用。')
+  assert.match(meta.description.en, /first model request/)
   ctx = await boot('fixture', config, [...basePatch, ...webPatch, ...transportOnly, ...presets, ...windowsOverlay], undefined, pathToFileURL(here + '/').href)
   disposeAdapter = ctx.llm.registerAdapter(['fixture'], new FixtureAdapter())
   assert.ok(ctx.agentPresets, 'the rc.5 preset registry plugin is mounted')
   const presetRows = await ctx.agentPresets.list()
   const ids = presetRows.map(preset => preset.id).sort()
   assert.deepEqual(ids, ['cordis', 'custom', 'minimal', 'ptc', 'standard'])
-  const restore = applyScopedToolVisibility(ctx.tools, scope => policies.get(scope))
+  let route
+  const connectionFixture = await ctx.plugin(scoped => {
+    scoped.provide('connection', { fetch: { register: entry => {
+      if (entry.path === '/api/dsh-capability-manager') route = entry.fetch
+      return () => {}
+    } } })
+    scoped.provide('pluginManager', { listBundles: async () => [] })
+  })
+  const capabilityPlugin = await ctx.plugin(capabilityManager)
+  assert.equal(typeof route, 'function', `missing services: ${capabilityManager.inject.filter(service => !ctx.get(service)).join(', ')}`)
+  const post = async body => {
+    const response = await route(new Request('http://localhost/api/dsh-capability-manager', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-dsh-capability-manager': '1' },
+      body: JSON.stringify(body),
+    }))
+    const state = await response.json()
+    assert.equal(response.status, 200, JSON.stringify(state))
+    return state
+  }
   try {
     for (const presetId of ids) {
-      let agentScope
+      const savedState = await post({ action: 'save', presetId, draft: {
+        disabledTools, enabledTools: [], disabledSkills: [], enabledSkills: [],
+      } })
+      assert.deepEqual(savedState.policy.disabledTools, disabledTools)
+      const sessionId = `session-${randomUUID()}`
       const handle = await ctx.agents.create({
-        sessionId: randomUUID(),
+        sessionId,
         meta: { cwd: workspace, agentPreset: presetId },
         agentOptions: { provider: 'fixture', model: 'fixture' },
-        setup: async scope => {
-          agentScope = scope
-          await ctx.agentPresets.mount(scope, presetId)
-        },
+        setup: async scope => { await ctx.agentPresets.mount(scope, presetId) },
       })
       handles.push(handle)
       const agent = handle.agent
       assert.equal(ctx.agentPresets.composedPreset(agent.ctx), presetId, `${presetId}: the actual Agent joined this registry composition`)
-      policies.set(agent, { disabledTools: ['fixture_disabled', 'mcp__fixture_docs__lookup'] })
       const firstTurnStart = capturedRequests.length
       agent.followup({ content: [{ type: 'text', text: `Inspect ${presetId} request composition.` }], source: { kind: 'user' } })
       await agent.whenIdle()
@@ -182,12 +206,17 @@ try {
       assert.equal(firstTurnAgentRequests.length, 1, `${presetId}: first followup produces exactly one tool-bearing Agent request`)
       assert.equal(capturedRequests.filter(isAgentRequest).length, expectedAgentRequests, `${presetId}: captured first requests reach ${expectedAgentRequests} across the preset Agents exercised so far`)
       assertCapturedRequest(presetId, firstTurnAgentRequests[0], 1)
+      const { actual } = await post({ action: 'state', presetId, sessionId })
+      assert.equal(actual?.inputTokens, 1234, `${presetId}: actual record retains reported input usage`)
+      assert.equal(actual.provider, 'fixture')
+      assert.equal(actual.model, 'fixture')
+      assert.equal(actual.budget.categoryCounts.runCode, presetId === 'ptc' ? 1 : 0)
       const model = { provider: 'fixture', model: 'fixture' }
       const lease = await ctx.agentPresets.acquireScope(presetId)
       try {
         const facts = await inspectPreset(ctx, lease.key, workspace, model, windowsSettings)
         const estimate = await preview(ctx, facts, {
-          disabledTools: policies.get(agent).disabledTools, disabledSkills: [], importedSkills: [],
+          disabledTools, disabledSkills: [], importedSkills: [],
         }, [], sdkDeclarations)
         const request = firstTurnAgentRequests[0]
         if (presetId === 'standard') {
@@ -228,12 +257,31 @@ try {
           agent,
           toolSet,
         })
+        if (windowsEntry && presetId === 'standard') {
+          for (const name of windowsTools) {
+            assert.equal(!!ctx.tools.executable(name, agent, toolSet), windowsNames.includes(name), `${windowsMode}: ${name} dispatch admission`)
+          }
+          const search = 'mcp__windows__search'
+          const result = await execute(search)
+          assert.equal(result.results[0].result.isError, windowsMode !== 'direct')
+          if (windowsMode === 'lazy') {
+            const reveal = await execute('windows_desktop', { names: [search] })
+            assert.equal(reveal.results[0].result.isError, false)
+            const revealedSet = await ctx.tools.resolve({ agent, modelSelection: model, signal: new AbortController().signal })
+            try {
+              assert.ok(ctx.tools.executable(search, agent, revealedSet), 'the next step admits the revealed bridge schema')
+            } finally {
+              revealedSet.dispose()
+            }
+          }
+        }
         await writeFile(mcpCallsFile, '', 'utf8')
         if (presetId === 'ptc') {
           assert.deepEqual(assembly.tools.map(tool => tool.name), ['run_code'], `${presetId}: request transports tool calls through run_code`)
           const sdk = assembly.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
           assert.ok(sdk.includes('fixture_enabled'), `${presetId}: PTC SDK declares the enabled tool`)
           assert.ok(!sdk.includes('fixture_disabled'), `${presetId}: PTC SDK omits the disabled tool`)
+          assert.ok(JSON.stringify(secondTurnAgentRequests[0].messages).includes(JSON.stringify(sdk).slice(1, -1)), 'captured request includes the rendered SDK')
           const enabled = await execute('run_code', { code: 'return await tools.fixture_enabled({})', description: 'Call enabled fixture tool' })
           assert.equal(enabled.results[0].result.isError, false, `${presetId}: actual PTC executor runs the ON tool via run_code`)
           expectedExecutions.push('fixture_enabled')
@@ -248,6 +296,7 @@ try {
         } else {
           assert.ok(assembly.tools.some(tool => tool.name === 'fixture_enabled'), `${presetId}: request declares the enabled tool`)
           assert.ok(!assembly.tools.some(tool => tool.name === 'fixture_disabled'), `${presetId}: request omits the disabled tool`)
+          assert.deepEqual(secondTurnAgentRequests[0].tools, assembly.tools, `${presetId}: captured schemas match the host assembly`)
           const enabled = await execute('fixture_enabled')
           assert.equal(enabled.results[0].result.isError, false, `${presetId}: actual native executor runs the ON tool`)
           expectedExecutions.push('fixture_enabled')
@@ -268,11 +317,43 @@ try {
         toolSet.dispose()
       }
     }
+    const enabled = await post({ action: 'save', presetId: 'standard', draft: {
+      disabledTools: [], enabledTools: disabledTools, disabledSkills: [], enabledSkills: [],
+    } })
+    assert.deepEqual(enabled.policy.enabledTools, disabledTools)
+    const handle = await ctx.agents.create({
+      sessionId: `session-${randomUUID()}`,
+      meta: { cwd: workspace, agentPreset: 'standard' },
+      agentOptions: { provider: 'fixture', model: 'fixture' },
+      setup: async scope => { await ctx.agentPresets.mount(scope, 'standard') },
+    })
+    handles.push(handle)
+    const agent = handle.agent
+    const start = capturedRequests.length
+    agent.followup({ content: [{ type: 'text', text: 'Check the re-enabled tools.' }], source: { kind: 'user' } })
+    await agent.whenIdle()
+    const requests = capturedRequests.slice(start).filter(isAgentRequest)
+    assert.equal(requests.length, 1)
+    assert.ok(disabledTools.every(name => requests[0].tools.some(tool => tool.name === name)))
+    const signal = new AbortController().signal
+    const toolSet = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal })
+    try {
+      const result = await ctx.tools.execute({
+        agent, signal, toolSet,
+        calls: disabledTools.map(name => ({ id: randomUUID(), name, arguments: '{}' })),
+      })
+      assert.equal(result.results.length, disabledTools.length)
+      assert.ok(result.results.every(row => !row.result.isError), 're-enabled tools execute in the new session')
+    } finally {
+      toolSet.dispose()
+    }
+    expectedAgentRequests += 1
   } finally {
-    restore()
+    await capabilityPlugin.dispose()
+    await connectionFixture.dispose()
   }
-  assert.equal(expectedAgentRequests, ids.length * 2, 'each of the four shipped presets and custom composition captured first and subsequent Agent requests')
-  assert.equal(capturedRequests.filter(isAgentRequest).length, ids.length * 2, 'exactly ten tool-bearing Agent requests were captured')
+  assert.equal(expectedAgentRequests, ids.length * 2 + 1, 'each preset captures two requests plus a new Agent after re-enabling tools')
+  assert.equal(capturedRequests.filter(isAgentRequest).length, expectedAgentRequests)
   console.log(`rc.5 real preset Agent request + execution composition passed for ${ids.length} presets (${expectedAgentRequests} Agent requests):`, ids.join(', '))
 } finally {
   for (const handle of handles.reverse()) await handle.dispose()

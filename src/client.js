@@ -182,7 +182,7 @@ function apply(ctx) {
     const [notice, setNotice] = useState('')
     const [toolQuery, setToolQuery] = useState('')
     const [skillQuery, setSkillQuery] = useState('')
-    const [toolGroup, setToolGroup] = useState('builtin')
+    const [toolGroup, setToolGroup] = useState(null)
     const [toolStatus, setToolStatus] = useState('all')
     const [skillStatus, setSkillStatus] = useState('all')
     const [skillGroup, setSkillGroup] = useState('global')
@@ -422,7 +422,9 @@ function apply(ctx) {
 
     const matches = (row, query, state) => (state === 'all' || row.enabled === (state === 'enabled')) &&
       `${row.name} ${row.description || ''} ${row.source || ''}`.toLowerCase().includes(query.toLowerCase())
-    const toolTab = (data.tools || []).filter(row => row.group === toolGroup)
+    const activeToolGroup = toolGroup ?? (data.tools.some(row => row.group === 'builtin' && !row.fixed) ? 'builtin'
+      : ['unknown', 'plugin', 'mcp'].find(group => data.tools.some(row => row.group === group)) ?? 'builtin')
+    const toolTab = data.tools.filter(row => row.group === activeToolGroup)
     const skillTab = (data.skills || []).filter(row => row.group === skillGroup)
     const tools = toolTab.filter(row => matches(row, toolQuery, toolStatus))
     const skills = skillTab.filter(row => matches(row, skillQuery, skillStatus))
@@ -549,7 +551,7 @@ function apply(ctx) {
 
     const toolGroups = ['builtin', 'plugin', 'mcp', ...(data.tools.some(row => row.group === 'unknown') ? ['unknown'] : [])]
     const toolPanel = h('section', { className: 'dcm-card dcm-list' }, h('div', { className: 'dcm-listhead' }, h('h2', null, '工具'),
-      tabs(toolGroups.map(group => [group, labelGroup(group)]), toolGroup, setToolGroup),
+      tabs(toolGroups.map(group => [group, labelGroup(group)]), activeToolGroup, setToolGroup),
       h('span', null, `${toolTab.filter(x => x.enabled).length} / ${toolTab.length} 已启用`)),
       h('div', { className: 'dcm-filter' }, h('input', { type: 'search', value: toolQuery, placeholder: '搜索名称、说明或来源', onChange: e => setToolQuery(e.target.value), 'aria-label': '搜索工具' }), statusFilter(toolStatus, setToolStatus)),
       h('div', { className: 'dcm-scroll', role: 'region', 'aria-label': '工具列表' }, tools.length ? tools.map(row => itemRow(row, 'tool')) : empty('没有符合条件的工具')))
@@ -598,7 +600,7 @@ function apply(ctx) {
           h('small', { title: row.description || '' }, row.description || '无说明')),
         h('span', { className: 'dcm-tokens' }, `≈${n(row.tokens)} tok`),
         row.fixed ? h('span', { className: 'dcm-fixed' }, '始终启用')
-          : kind === 'tool' && row.available === false ? h('span', { className: 'dcm-fixed', title: row.reason }, row.defaultEnabled ? '默认声明' : '默认未声明')
+          : kind === 'tool' && row.available === false ? h('span', { className: 'dcm-fixed', title: row.reason }, row.conditional ? '由会话决定' : row.defaultEnabled ? '默认声明' : '默认未声明')
             : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy, title: row.reason, onClick: () => toggle(kind, row) }, h('span')))
     }
   }

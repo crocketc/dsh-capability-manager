@@ -19,7 +19,7 @@ async function runtime(t) {
   const scopes = new Map(presetIds.map(id => [id, { id }]))
   const definitions = new Map([
     ['standard', [
-      { name: 'read', description: 'Read a file', parameters: {} },
+      { name: 'read', description: 'Read a file', parameters: {}, source: { kind: 'dsh' } },
       { name: 'observe', description: 'Observe context', parameters: {}, source: { kind: 'plugin', plugin: 'context-tools' } },
     ]],
     ['ptc', [

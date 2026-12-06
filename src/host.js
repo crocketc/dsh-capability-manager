@@ -2,23 +2,6 @@ import { estimateTextTokens, measureInitialRequest } from './measurement.js'
 import { reservedTools, skillEnabled, toolEnabled } from './policy.js'
 import { countRequestCapabilities, excludedRuntimeSection } from './accounting.js'
 
-const builtinTools = new Set((
-  'bash pwsh shell fs read write edit apply_patch glob grep ls list_files read_file write_file edit_file ' +
-  'read_image search_files skill todo_write schedule sleep web_search web_fetch ask_user_question ' +
-  'exit_plan_mode enter_plan_mode subagent subagent_fork subagent_control workflow present_files ' +
-  'working_directory jobs job_start job_wait job_list job_kill job_output get_goal create_goal update_goal ' +
-  'run_code session_query plan_mode plan document read_document create_document load_workspace_dependencies ' +
-  'str_replace_editor wait_agent list_agents send_message interrupt_agent list_subagent_models present cordis_inspect lsp ' +
-  'session_send_message list_workspace list_session schedule_create schedule_list schedule_view schedule_edit ' +
-  'team_task_create team_task_list team_task_get team_task_update terminal_open terminal_send terminal_read terminal_signal terminal_close ' +
-  'plugin_manager cordis_inspect_list cordis_inspect_query office_render office_convert office_recalculate'
-).split(' '))
-
-export function groupOf(name) {
-  if (mcpServerOf(name)) return 'mcp'
-  return builtinTools.has(name) ? 'builtin' : 'unknown'
-}
-
 export function originOf(group) {
   return group === 'builtin' ? 'dsh' : group
 }
@@ -51,8 +34,8 @@ function labelForTool(name, group, definition) {
 }
 
 export function groupForDefinition(definition) {
-  const known = groupOf(definition.name)
-  if (known !== 'unknown') return known
+  if (mcpServerOf(definition.name)) return 'mcp'
+  if (definition.name === 'run_code' || ['builtin', 'dsh'].includes(definition.source?.kind)) return 'builtin'
   const sourcePlugin = definition.source?.plugin
   if (definition.source?.kind === 'plugin'
     || (typeof sourcePlugin === 'string' && sourcePlugin.trim())
@@ -118,10 +101,11 @@ export function applyScopedToolVisibility(api, policyForScope) {
       const set = await originalResolve.apply(this, args)
       const agent = args[0]?.agent
       const policy = policyForScope(agent)
-      const registry = api.view?.(agent)?.registrations
+      if (!policy?.disabledTools.length) return set
+      const registry = this.view?.(agent)?.registrations
       const definitions = [...(set?.view(agent)?.values() ?? [])]
-      const windowsGate = hasWindowsGate(api, definitions)
-      const disabled = definitions.filter(tool => policy?.disabledTools.includes(tool.name)
+      const windowsGate = hasWindowsGate(this, definitions)
+      const disabled = definitions.filter(tool => policy.disabledTools.includes(tool.name)
         && canManageTool(tool, registry?.get(tool.name), windowsGate)).map(tool => tool.name)
       return disabled?.length ? filteredStepToolSet(set, new Set(disabled)) : set
     }
@@ -139,8 +123,9 @@ export function applyScopedToolVisibility(api, policyForScope) {
   function view(scope) {
     const result = original.call(this, scope)
     const policy = policyForScope(scope)
+    if (!policy?.disabledTools.length) return result
     const windowsGate = hasWindowsGate({}, [...result.visible.values()])
-    const denied = [...result.visible.values()].filter(tool => policy?.disabledTools.includes(tool.name)
+    const denied = [...result.visible.values()].filter(tool => policy.disabledTools.includes(tool.name)
       && canManageTool(tool, result.registrations.get(tool.name), windowsGate)).map(tool => tool.name)
     if (!denied?.length) return result
     for (const name of denied) {
@@ -217,9 +202,10 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings) {
   const defaults = readDefinitions(api, scope)
   const registrations = api.view?.(scope)?.registrations
   const windowsGate = hasWindowsGate(api, defaults)
+  const conditionalNames = new Set(defaults.filter(tool => registrations?.get(tool.name)?.when).map(tool => tool.name))
   const editableNames = new Set(defaults.filter(tool => canManageTool(tool, registrations?.get(tool.name), windowsGate)).map(tool => tool.name))
   const requestableNames = new Set(defaults.filter(tool => {
-    if (registrations?.get(tool.name)?.when) return false
+    if (conditionalNames.has(tool.name)) return false
     if (!windowsGate || !isWindowsTool(tool.name)) return true
     // dsh-windows-mcp 0.2.18 applies this restriction as each Agent is created.
     return windowsSettings?.defaultGrant === true && (tool.name === 'windows_desktop') === (windowsSettings.lazyTools !== false)
@@ -231,11 +217,11 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings) {
     .find(tool => tool.name === 'run_code') : undefined
   const supportsSkills = defaults.some(tool => tool.name === 'skill')
   const skills = supportsSkills ? await ctx.skills.list({ scope, cwd }) : []
-  return { legacy, defaults, requestableNames, editableNames, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
+  return { legacy, defaults, requestableNames, editableNames, conditionalNames, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
 }
 
 export async function preview(ctx, facts, policy, globalDefinitions, declarations) {
-  const { legacy, defaults, requestableNames = new Set(defaults.map(tool => tool.name)), editableNames = requestableNames, ptcSection, ptc, runCode, skills, supportsSkills, scope, model } = facts
+  const { legacy, defaults, requestableNames = new Set(defaults.map(tool => tool.name)), editableNames = requestableNames, conditionalNames, ptcSection, ptc, runCode, skills, supportsSkills, scope, model } = facts
   const defaultByName = new Map(defaults.map(tool => [tool.name, tool]))
   const fixed = name => reservedTools.has(name)
   const selected = new Map(defaults.filter(tool => requestableNames.has(tool.name) && (fixed(tool.name) || !editableNames.has(tool.name) || toolEnabled(policy, tool.name, true))).map(tool => [tool.name, tool]))
@@ -255,9 +241,10 @@ export async function preview(ctx, facts, policy, globalDefinitions, declaration
     groups.set(tool.name, group)
     const inPreset = defaultByName.has(tool.name)
     const available = inPreset && editableNames.has(tool.name)
+    const conditional = conditionalNames?.has(tool.name) ?? false
     tools.set(tool.name, {
       name: tool.name, description: tool.description, group, source: labelForTool(tool.name, group, tool),
-      available, defaultEnabled: inPreset && requestableNames.has(tool.name), enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
+      available, conditional, defaultEnabled: inPreset && requestableNames.has(tool.name), enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
       reason: available ? undefined : inPreset
         ? '受 DSH 门控或延迟暴露影响，无法保证开关与请求声明一致'
         : '当前预设无法单独挂载此工具',
