@@ -3,7 +3,7 @@
   <h1>DSH Agent 能力管理</h1>
   <p><strong>按 Agent 预设管理工具与技能，并看清它们在新会话首个模型请求中的注入规模。</strong></p>
   <p>
-    <code>准备发布 0.3.0</code>
+    <code>v0.4.0</code>
     <code>DSH 0.2.2-rc.5</code>
     <code>Web profile</code>
     <code>Node.js ≥24.9</code>
