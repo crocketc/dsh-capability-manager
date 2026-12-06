@@ -8,7 +8,7 @@
 
 **Tech Stack:** DSH Cordis Web 插件、React-compatible `createElement`、原生 CSS、Node.js ES modules。
 
-**Spec:** `docs/superpowers/specs/2026-11-30-capability-manager-iteration-design.md`
+**Spec:** `docs/archive/superpowers/specs/2026-11-30-capability-manager-iteration-design.md`
 
 ## Global Constraints
 

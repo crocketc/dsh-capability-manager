@@ -1,0 +1,31 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            integration/dsh-rc5/package-lock.json
+            integration/dsh-rc5-presets/package-lock.json
+      - name: Run unit tests
+        run: npm test
+      - name: Install DSH rc.5 integration dependencies
+        run: npm ci --prefix integration/dsh-rc5
+      - name: Verify DSH MCP tool request and execution
+        run: npm run --prefix integration/dsh-rc5 verify
+      - name: Install preset composition dependencies
+        run: npm ci --prefix integration/dsh-rc5-presets
+      - name: Verify real preset request composition
+        run: npm run --prefix integration/dsh-rc5-presets verify
