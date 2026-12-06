@@ -3,7 +3,10 @@
   "version": "0.4.2",
   "description": "Manage Agent capabilities and first-request token budgets in DeepSeek Harness",
   "icon": "./icon.svg",
-  "repository": "git+https://github.com/crocketc/dsh-capability-manager.git",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/crocketc/dsh-capability-manager"
+  },
   "type": "module",
   "exports": {
     ".": "./src/index.js",
