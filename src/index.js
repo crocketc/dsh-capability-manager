@@ -4,11 +4,12 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import manifest from '../package.json' with { type: 'json' }
 import { openPolicyStore } from './policy.js'
-import { applyScopedToolVisibility, applySkillVisibility, canManageTool, groupForDefinition, hasWindowsGate, inspectPreset, isWorkspaceSkill, preview, readDefinitions, textOf } from './host.js'
+import { applyScopedToolVisibility, applySkillVisibility, canManageTool, hasWindowsGate, inspectPreset, isWorkspaceSkill, preview, readDefinitions, textOf } from './host.js'
 import { quoteMonthly } from './pricing.js'
 import { formatBudget, readInitial, sdkDeclarations } from './accounting.js'
 import { importSkill, searchSkills } from './discovery.js'
 import { formatGitHubComparison } from './plugin-update.js'
+import { invalidateToolSourceCache, resolveToolSources, sourceForDefinition } from './tool-sources.js'
 
 export const name = 'dsh-capability-manager'
 export const inject = ['connection', 'agentPresets', 'agents', 'workspaceRegistry', 'skills', 'tools', 'systemPrompt', 'agentDefaultModel', 'llm', 'pluginManager']
@@ -63,7 +64,10 @@ export async function apply(ctx) {
     restoreToolView()
     for (const dispose of removedOnDispose) dispose()
   }, 'capability-manager.runtime')
-  ctx.on('tools/change', () => { toolRegistryRevision++ })
+  ctx.on('tools/change', () => {
+    toolRegistryRevision++
+    invalidateToolSourceCache()
+  })
 
   function bind(agent) {
     const presetId = ctx.agentPresets.composedPreset(agent.ctx)
@@ -133,7 +137,9 @@ export async function apply(ctx) {
 
   async function recordFirstRequest(agent, session) {
     const sections = firstSystemSections.get(agent)
-    const groups = new Map(readDefinitions(ctx.tools, agent).map(tool => [tool.name, groupForDefinition(tool)]))
+    const definitions = readDefinitions(ctx.tools, agent)
+    const sources = await resolveToolSources(ctx, agent, definitions)
+    const groups = new Map(definitions.map(tool => [tool.name, sourceForDefinition(sources, tool).group]))
     const workspace = ctx.workspaceRegistry.list().find(row => row.sessionIds.includes(session.id))
     const workspaceSkillNames = new Set((await ctx.skills.list({ scope: agent, cwd: session.header.cwd }))
       .filter(isWorkspaceSkill).map(skill => skill.name))
@@ -206,20 +212,7 @@ export async function apply(ctx) {
     let model
     let pricingError = false
     try { model = ctx.agentDefaultModel.currentSelection() } catch { pricingError = true }
-    const otherTools = new Map()
-    const addTools = tools => {
-      for (const tool of tools) if (!otherTools.has(tool.name) && tool.name !== 'run_code') otherTools.set(tool.name, tool)
-    }
-    // A scope-less tool view is the registry catalog, not proof that an Agent
-    // can call each entry. Build candidates only from definitions exposed by a
-    // concrete preset scope so internal registrations never enter the catalog.
-    await Promise.all(presets.filter(row => row.available && row.id !== presetId).map(row =>
-      usingPreset(ctx, row.id, scope => addTools(readDefinitions(ctx.tools, scope))).catch(error => {
-        ctx.logger.debug(`Capability inventory for ${row.id}: ${String(error)}`)
-      }),
-    ))
     return usingPreset(ctx, presetId, async scope => {
-      const args = [...otherTools.values()]
       let windowsSettings
       try {
         windowsSettings = JSON.parse(await readFile(join(home, 'dsh-windows-mcp.settings.json'), 'utf8')).plugin
@@ -227,10 +220,11 @@ export async function apply(ctx) {
         if (error.code !== 'ENOENT') ctx.logger.debug(`Windows MCP settings: ${String(error)}`)
       }
       const facts = await inspectPreset(ctx, scope, workspace?.path, model, windowsSettings)
-      const baseline = await preview(ctx, facts, policy, args, sdkDeclarations)
+      const sources = await resolveToolSources(ctx, scope, facts.defaults)
+      const baseline = await preview(ctx, facts, policy, [], sdkDeclarations, sources)
       const draft = body.draft ? validatedPolicy(body.draft, policy, baseline.tools, baseline.skills) : policy
       if (save && !body.draft) throw makeError('缺少待保存的预设开关')
-      const current = body.draft ? await preview(ctx, facts, draft, args, sdkDeclarations) : baseline
+      const current = body.draft ? await preview(ctx, facts, draft, [], sdkDeclarations, sources) : baseline
       if (save) await store.save(presetId, draft)
       const budget = formatBudget({ ...current.measured, categoryCounts: current.categoryCounts }, current.count)
       const savedBudget = save ? budget : formatBudget({ ...baseline.measured, categoryCounts: baseline.categoryCounts }, baseline.count)

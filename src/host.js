@@ -1,6 +1,7 @@
 import { estimateTextTokens, measureInitialRequest } from './measurement.js'
 import { reservedTools, skillEnabled, toolEnabled } from './policy.js'
 import { countRequestCapabilities, excludedRuntimeSection } from './accounting.js'
+import { sourceForDefinition } from './tool-sources.js'
 
 export function originOf(group) {
   return group === 'builtin' ? 'dsh' : group
@@ -17,29 +18,8 @@ function mcpServerOf(name) {
   return match?.[1]
 }
 
-function pluginLabel(definition) {
-  const source = definition.source
-  const label = typeof source === 'object' && source !== null && source.kind === 'plugin'
-    ? source.plugin ?? source.name ?? source.id
-    : source?.plugin
-  return typeof label === 'string' && label.trim() ? label.trim()
-    : typeof definition.plugin === 'string' && definition.plugin.trim() ? definition.plugin.trim()
-      : '插件工具'
-}
-
-function labelForTool(name, group, definition) {
-  if (group === 'mcp') return mcpServerOf(name)
-  if (group === 'builtin') return '内置工具'
-  return group === 'plugin' ? pluginLabel(definition) : '来源未知'
-}
-
 export function groupForDefinition(definition) {
   if (mcpServerOf(definition.name)) return 'mcp'
-  if (definition.name === 'run_code' || ['builtin', 'dsh'].includes(definition.source?.kind)) return 'builtin'
-  const sourcePlugin = definition.source?.plugin
-  if (definition.source?.kind === 'plugin'
-    || (typeof sourcePlugin === 'string' && sourcePlugin.trim())
-    || (typeof definition.plugin === 'string' && definition.plugin.trim())) return 'plugin'
   return 'unknown'
 }
 
@@ -220,7 +200,7 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings) {
   return { legacy, defaults, requestableNames, editableNames, conditionalNames, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
 }
 
-export async function preview(ctx, facts, policy, globalDefinitions, declarations) {
+export async function preview(ctx, facts, policy, _globalDefinitions, declarations, sources) {
   const { legacy, defaults, requestableNames = new Set(defaults.map(tool => tool.name)), editableNames = requestableNames, conditionalNames, ptcSection, ptc, runCode, skills, supportsSkills, scope, model } = facts
   const defaultByName = new Map(defaults.map(tool => [tool.name, tool]))
   const fixed = name => reservedTools.has(name)
@@ -235,15 +215,19 @@ export async function preview(ctx, facts, policy, globalDefinitions, declaration
   })
   const tools = new Map()
   const groups = new Map()
-  for (const tool of [...defaults, ...globalDefinitions]) {
+  for (const tool of defaults) {
     if (tools.has(tool.name)) continue
-    const group = groupForDefinition(tool)
+    const sourceInfo = sourceForDefinition(sources, tool)
+    const group = sourceInfo.group
     groups.set(tool.name, group)
     const inPreset = defaultByName.has(tool.name)
     const available = inPreset && editableNames.has(tool.name)
     const conditional = conditionalNames?.has(tool.name) ?? false
+    const requestable = conditional ? undefined : selected.has(tool.name)
     tools.set(tool.name, {
-      name: tool.name, description: tool.description, group, source: labelForTool(tool.name, group, tool),
+      name: tool.name, description: tool.description, group, provider: sourceInfo.provider, source: sourceInfo.provider,
+      sourceEvidence: sourceInfo.evidence, loaded: inPreset, requestable,
+      requestState: conditional ? 'conditional' : requestable ? 'included' : 'excluded',
       available, conditional, defaultEnabled: inPreset && requestableNames.has(tool.name), enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
       reason: available ? undefined : inPreset
         ? '受 DSH 门控或延迟暴露影响，无法保证开关与请求声明一致'
@@ -252,15 +236,18 @@ export async function preview(ctx, facts, policy, globalDefinitions, declaration
     })
   }
   if (runCode && !tools.has(runCode.name)) {
+    const sourceInfo = sourceForDefinition(sources, runCode)
     tools.set(runCode.name, {
-      ...runCode, group: 'builtin', source: 'PTC 入口', available: true, defaultEnabled: true, enabled: true, fixed: true,
+      ...runCode, group: sourceInfo.group, provider: sourceInfo.provider, source: sourceInfo.provider,
+      sourceEvidence: sourceInfo.evidence, loaded: true, requestable: true,
+      available: true, defaultEnabled: true, enabled: true, fixed: true,
       tokens: estimateTextTokens(JSON.stringify(runCode)) + 4,
     })
-    groups.set(runCode.name, 'builtin')
+    groups.set(runCode.name, sourceInfo.group)
   }
   for (const row of tools.values()) {
     if (ptc && row.name !== 'run_code' && ptcSection) {
-      const tool = defaultByName.get(row.name) ?? globalDefinitions.find(item => item.name === row.name)
+      const tool = defaultByName.get(row.name)
       if (tool) {
         const fragments = declarations(ptcSection.text([tool]), groups)
         row.tokens = estimateTextTokens(fragments.map(part => part.text).join(''))

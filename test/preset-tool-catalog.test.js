@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { apply } from '../src/index.js'
 
-async function runtime(t) {
+async function runtime(t, options = {}) {
   const home = await mkdtemp(join(tmpdir(), 'dsh-capability-catalog-'))
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -17,6 +17,18 @@ async function runtime(t) {
 
   const presetIds = ['standard', 'ptc', 'minimal', 'cordis', 'custom']
   const scopes = new Map(presetIds.map(id => [id, { id }]))
+  const packages = new Map()
+  for (const fixture of options.packages ?? []) {
+    const dir = join(home, 'packages', fixture.name.replaceAll('/', '_'))
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: fixture.name, version: '1.0.0' }))
+    for (const [path, source] of Object.entries(fixture.files ?? {})) {
+      const file = join(dir, path)
+      await mkdir(dirname(file), { recursive: true })
+      await writeFile(file, source)
+    }
+    packages.set(fixture.moduleName, { name: fixture.name, version: '1.0.0', dir, manifestPath: join(dir, 'package.json') })
+  }
   const definitions = new Map([
     ['standard', [
       { name: 'read', description: 'Read a file', parameters: {}, source: { kind: 'dsh' } },
@@ -75,6 +87,12 @@ async function runtime(t) {
       defaultId: 'standard',
       list: async () => presetIds.map(id => ({ id })),
       acquireScope: async id => ({ key: scopes.get(id), async [Symbol.asyncDispose]() {} }),
+      inspectCompositions: scope => [{ id: scope.id, modules: options.compositions?.[scope.id] ?? [], leakedServices: [] }],
+    },
+    pluginPackages: { packageOf: specifier => packages.get(specifier) },
+    pluginManager: {
+      listPlugins: async () => options.plugins ?? [],
+      listBundles: async () => options.bundles ?? [],
     },
     workspaceRegistry: { list: () => [] },
     agentDefaultModel: { currentSelection: () => undefined },
@@ -133,7 +151,7 @@ test('Windows MCP first-request budget follows the fresh-session exposure settin
   }
 })
 
-test('the catalog uses scoped Agent tools for builtin and registered custom presets', async t => {
+test('the catalog uses the selected Agent scope and leaves unproven providers unknown', async t => {
   const { post } = await runtime(t)
   const response = await post({ action: 'state', presetId: 'standard' })
   assert.equal(response.status, 200)
@@ -141,11 +159,10 @@ test('the catalog uses scoped Agent tools for builtin and registered custom pres
 
   assert.equal(tools.some(tool => tool.name === 'cordis_inspect'), false)
   const byName = new Map(tools.map(tool => [tool.name, tool]))
-  assert.deepEqual([byName.get('read').group, byName.get('read').source], ['builtin', '内置工具'])
-  assert.deepEqual([byName.get('observe').group, byName.get('observe').source], ['plugin', 'context-tools'])
-  assert.deepEqual([byName.get('mcp__docs__search').group, byName.get('mcp__docs__search').source], ['mcp', 'docs'])
-  assert.deepEqual([byName.get('third_party').group, byName.get('third_party').source], ['unknown', '来源未知'])
-  assert.equal(byName.get('mcp__docs__search').reason, '当前预设无法单独挂载此工具')
+  assert.deepEqual([byName.get('read').group, byName.get('read').source], ['unknown', '来源未知'])
+  assert.deepEqual([byName.get('observe').group, byName.get('observe').source], ['unknown', '来源未知'])
+  assert.equal(byName.has('mcp__docs__search'), false)
+  assert.equal(byName.has('third_party'), false)
 
   for (const presetId of ['standard', 'ptc', 'minimal', 'cordis', 'custom']) {
     const stateResponse = await post({ action: 'state', presetId })
@@ -161,13 +178,121 @@ test('the catalog uses scoped Agent tools for builtin and registered custom pres
   }
 })
 
-test('a tool outside the preset range is unavailable and cannot be saved as enabled', async t => {
+test('the selected Agent catalog shows provider evidence separately from loading and requestability', async t => {
+  const { post } = await runtime(t, {
+    packages: [{ name: '@acme/context-tools', moduleName: '@acme/context-tools', files: {
+      'src/index.js': "const definition = defineTool({ name: 'observe', description: 'Observe context', parameters: {} }); export function apply(ctx) { ctx.tools.register(definition) }",
+    } }],
+    compositions: { standard: [{ moduleName: '@acme/context-tools', baseUrl: 'file:///profile/preset.yml', useHostBase: true }] },
+    bundles: [{ name: '@acme/context-tools', availability: 'profile', installed: true }],
+  })
+  const initial = await (await post({ action: 'state', presetId: 'standard' })).json()
+  const byName = new Map(initial.tools.map(tool => [tool.name, tool]))
+
+  assert.deepEqual([byName.get('observe').group, byName.get('observe').provider, byName.get('observe').sourceEvidence],
+    ['plugin', '@acme/context-tools', 'package-declaration'])
+  assert.deepEqual([byName.get('observe').loaded, byName.get('observe').requestable], [true, true])
+  assert.deepEqual([byName.get('read').group, byName.get('read').provider, byName.get('read').loaded], ['unknown', '来源未知', true])
+  assert.equal(byName.has('third_party'), false, 'a tool exposed only by another preset is outside the selected Agent catalog')
+
+  const disabled = await (await post({ action: 'state', presetId: 'standard', draft: {
+    disabledTools: ['observe'], enabledTools: [], disabledSkills: [], enabledSkills: [],
+  } })).json()
+  const disabledObserve = disabled.tools.find(tool => tool.name === 'observe')
+  assert.deepEqual([disabledObserve.loaded, disabledObserve.requestable, disabledObserve.enabled], [true, false, false])
+  assert.equal(initial.budget.count, 2)
+  assert.equal(disabled.budget.count, 1)
+})
+
+test('the selected catalog rejects conflicting owners and accepts a static declaration from an active package', async t => {
+  const compositions = { standard: [
+    { moduleName: '@acme/context-tools', baseUrl: 'file:///profile/preset.yml', useHostBase: true },
+    { moduleName: '@acme/overlap', baseUrl: 'file:///profile/preset.yml', useHostBase: true },
+  ] }
+  const { post } = await runtime(t, {
+    packages: [
+      { name: '@acme/context-tools', moduleName: '@acme/context-tools', files: {
+        'src/index.js': "const definition = { name: 'observe', description: 'Observe context', parameters: {} }; export function apply(ctx) { ctx.tools.register(definition) }",
+      } },
+      { name: '@acme/overlap', moduleName: '@acme/overlap', files: {
+        'src/index.js': "export function apply(ctx) { ctx.tools.register(defineTool({ name: 'observe', description: 'Duplicate', parameters: {} })) }",
+      } },
+      { name: '@acme/not-loaded', moduleName: '@acme/not-loaded', files: {
+        'src/index.js': "export function apply(ctx) { ctx.tools.register(defineTool({ name: 'read', description: 'Static only', parameters: {} })) }",
+      } },
+    ],
+    compositions,
+    bundles: [
+      { name: '@acme/context-tools', availability: 'profile', installed: true },
+      { name: '@acme/overlap', availability: 'profile', installed: true },
+      { name: '@acme/not-loaded', availability: 'profile', installed: true },
+    ],
+  })
+  const first = await (await post({ action: 'state', presetId: 'standard' })).json()
+  const observe = first.tools.find(tool => tool.name === 'observe')
+  assert.deepEqual([observe.group, observe.provider, observe.sourceEvidence], ['unknown', '来源未知', 'unknown'])
+
+  compositions.standard.pop()
+  const afterUnload = await (await post({ action: 'state', presetId: 'standard' })).json()
+  const singleOwner = afterUnload.tools.find(tool => tool.name === 'observe')
+  assert.deepEqual([singleOwner.group, singleOwner.provider, singleOwner.sourceEvidence],
+    ['plugin', '@acme/context-tools', 'package-declaration'])
+  assert.deepEqual([afterUnload.tools.find(tool => tool.name === 'read').group,
+    afterUnload.tools.find(tool => tool.name === 'read').provider], ['unknown', '来源未知'],
+  'an installed package outside the active preset composition is not source evidence')
+})
+
+test('a global package needs a live loader entry before it can provide source evidence', async t => {
+  const plugin = { moduleName: '@acme/context-tools', enabled: true, fiberPhase: 'active' }
+  const { post } = await runtime(t, {
+    packages: [{ name: '@acme/context-tools', moduleName: '@acme/context-tools', files: {
+      'src/index.js': "export function apply(ctx) { ctx.tools.register(defineTool({ name: 'observe', description: 'Observe context', parameters: {} })) }",
+    } }],
+    plugins: [plugin],
+    bundles: [{ name: '@acme/context-tools', availability: 'profile', installed: true }],
+  })
+  const before = await (await post({ action: 'state', presetId: 'standard' })).json()
+  assert.equal(before.tools.find(tool => tool.name === 'observe').provider, '@acme/context-tools')
+
+  plugin.fiberPhase = 'unloading'
+  const after = await (await post({ action: 'state', presetId: 'standard' })).json()
+  assert.deepEqual([after.tools.find(tool => tool.name === 'observe').group,
+    after.tools.find(tool => tool.name === 'observe').provider], ['unknown', '来源未知'])
+})
+
+test('an installation-provided DSH resource tool stays built in when also declared by the profile', async t => {
+  const { post, addMcpSchema } = await runtime(t, {
+    packages: [{ name: '@deepseek-ai/dsh-tool-mcp', moduleName: '@deepseek-ai/dsh-tool-mcp', files: {
+      'src/index.js': "export function apply(ctx) { ctx.tools.register(defineTool({ name: 'list_mcp_resources', description: 'List MCP resources', parameters: {} })) }",
+    } }],
+    compositions: { standard: [{ moduleName: '@deepseek-ai/dsh-tool-mcp', baseUrl: 'file:///profile/preset.yml', useHostBase: true }] },
+    bundles: [{ name: '@deepseek-ai/dsh-tool-mcp', availability: 'installation', installed: true }],
+  })
+  const before = (await (await post({ action: 'state', presetId: 'standard' })).json()).tools
+  assert.equal(before.some(tool => tool.name === 'list_mcp_resources'), false)
+  addMcpSchema({ name: 'list_mcp_resources', description: 'List MCP resources', parameters: {} }, ['standard'])
+  const resourceTool = (await (await post({ action: 'state', presetId: 'standard' })).json()).tools.find(tool => tool.name === 'list_mcp_resources')
+  assert.deepEqual([resourceTool.group, resourceTool.provider, resourceTool.sourceEvidence],
+    ['builtin', '@deepseek-ai/dsh-tool-mcp', 'package-declaration'])
+})
+
+test('an uninstalled profile catalog bundle does not provide source evidence', async t => {
+  const { post } = await runtime(t, {
+    packages: [{ name: '@deepseek-ai/dsh-tool-read', moduleName: '@deepseek-ai/dsh-tool-read', files: {
+      'src/index.js': "export function apply(ctx) { ctx.tools.register(defineTool({ name: 'read', description: 'Read', parameters: {} })) }",
+    } }],
+    compositions: { standard: [{ moduleName: '@deepseek-ai/dsh-tool-read', baseUrl: 'file:///profile/preset.yml', useHostBase: true }] },
+    bundles: [{ name: '@deepseek-ai/dsh-tool-read', availability: 'profile', installed: false }],
+  })
+  const read = (await (await post({ action: 'state', presetId: 'standard' })).json()).tools.find(tool => tool.name === 'read')
+  assert.deepEqual([read.group, read.provider, read.sourceEvidence], ['unknown', '来源未知', 'unknown'])
+})
+
+test('tools outside the selected preset are omitted and cannot be saved as enabled', async t => {
   const { post } = await runtime(t)
   const initialResponse = await post({ action: 'state', presetId: 'standard' })
   const initial = await initialResponse.json()
-  const outside = initial.tools.find(tool => tool.name === 'mcp__docs__search')
-  assert.equal(outside.available, false)
-  assert.equal(outside.enabled, false)
+  assert.equal(initial.tools.some(tool => tool.name === 'mcp__docs__search'), false)
 
   const saveResponse = await post({ action: 'save', presetId: 'standard', draft: {
     disabledTools: [], enabledTools: ['mcp__docs__search'], disabledSkills: [], enabledSkills: [],
@@ -177,8 +302,7 @@ test('a tool outside the preset range is unavailable and cannot be saved as enab
   assert.deepEqual(saved.policy.enabledTools, [])
   const afterResponse = await post({ action: 'state', presetId: 'standard' })
   const after = await afterResponse.json()
-  assert.equal(after.tools.find(tool => tool.name === 'mcp__docs__search').available, false)
-  assert.equal(after.tools.find(tool => tool.name === 'mcp__docs__search').enabled, false)
+  assert.equal(after.tools.some(tool => tool.name === 'mcp__docs__search'), false)
 })
 
 test('the MCP catalog counts deferred declarations and withholds switches for host-managed tools', async t => {
@@ -189,11 +313,15 @@ test('the MCP catalog counts deferred declarations and withholds switches for ho
   const byName = new Map(state.tools.map(tool => [tool.name, tool]))
 
   assert.equal(byName.get('mcp__docs__search').source, 'docs')
+  assert.equal(byName.get('mcp__docs__search').sourceEvidence, 'mcp-name')
   assert.equal(byName.get('mcp__docs__lookup').source, 'docs')
   assert.equal(byName.get('mcp__docs__search').available, true)
   assert.equal(byName.get('mcp__docs__lookup').available, true)
   assert.equal(byName.get('mcp__gated__snapshot').available, false)
   assert.equal(byName.get('mcp__gated__snapshot').enabled, false)
+  assert.equal(byName.get('mcp__gated__snapshot').loaded, true)
+  assert.equal(byName.get('mcp__gated__snapshot').requestState, 'conditional')
+  assert.equal(byName.get('mcp__gated__snapshot').requestable, undefined)
   assert.equal(byName.get('mcp__deferred__search').available, false)
   assert.equal(byName.get('mcp__deferred__search').enabled, true)
   assert.equal(state.budget.categoryCounts.mcp, 3)
@@ -236,14 +364,10 @@ test('the MCP catalog revision and rows refresh after DSH registry changes', asy
   assert.equal(removed.tools.some(tool => tool.name === 'mcp__calendar__events'), false)
 })
 
-test('a schema registered only in another preset stays outside this preset switch range', async t => {
+test('a schema registered only in another preset stays outside the selected catalog', async t => {
   const { post, addMcpSchema } = await runtime(t)
   addMcpSchema({ name: 'mcp__calendar__events', description: 'List calendar events', parameters: {} }, ['cordis'])
 
   const standard = await (await post({ action: 'state', presetId: 'standard' })).json()
-  const schema = standard.tools.find(tool => tool.name === 'mcp__calendar__events')
-  assert.ok(schema)
-  assert.equal(schema.group, 'mcp')
-  assert.equal(schema.available, false)
-  assert.equal(schema.enabled, false)
+  assert.equal(standard.tools.some(tool => tool.name === 'mcp__calendar__events'), false)
 })

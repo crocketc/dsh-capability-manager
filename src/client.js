@@ -421,7 +421,7 @@ function apply(ctx) {
     if (!data) return h('div', { className: 'dcm' }, h(Style), h('header', { className: 'dcm-head' }, h('h1', null, 'Agent 能力管理')), error ? h('div', { className: 'dcm-error', role: 'alert' }, error) : h('p', { className: 'dcm-muted' }, '正在读取 DSH 能力目录…'))
 
     const matches = (row, query, state) => (state === 'all' || row.enabled === (state === 'enabled')) &&
-      `${row.name} ${row.description || ''} ${row.source || ''}`.toLowerCase().includes(query.toLowerCase())
+      `${row.name} ${row.description || ''} ${row.provider || row.source || ''}`.toLowerCase().includes(query.toLowerCase())
     const activeToolGroup = toolGroup ?? (data.tools.some(row => row.group === 'builtin' && !row.fixed) ? 'builtin'
       : ['unknown', 'plugin', 'mcp'].find(group => data.tools.some(row => row.group === group)) ?? 'builtin')
     const toolTab = data.tools.filter(row => row.group === activeToolGroup)
@@ -594,10 +594,14 @@ function apply(ctx) {
     }
     function empty(text) { return h('p', { className: 'dcm-empty', role: 'status' }, text) }
     function itemRow(row, kind) {
+      const toolStatus = kind === 'tool'
+        ? `${labelGroup(row.group)} · 提供者 ${row.provider || '来源未知'} · ${row.loaded ? '已加载' : '未加载'} · ${row.requestState === 'conditional' ? '由请求条件决定' : row.requestable ? '预计进入首请求' : '当前不进入首请求'}`
+        : undefined
       return h('div', { className: 'dcm-row', key: `${kind}:${row.name}` },
         h('div', { className: 'dcm-row-info' },
           h('div', { className: 'dcm-row-title' }, h('strong', { title: row.name }, row.name), row.source ? h('small', { className: 'dcm-source', title: row.source }, row.source) : null),
-          h('small', { title: row.description || '' }, row.description || '无说明')),
+          h('small', { title: row.description || '' }, row.description || '无说明'),
+          toolStatus ? h('small', { className: 'dcm-source-status' }, toolStatus) : null),
         h('span', { className: 'dcm-tokens' }, `≈${n(row.tokens)} tok`),
         row.fixed ? h('span', { className: 'dcm-fixed' }, '始终启用')
           : kind === 'tool' && row.available === false ? h('span', { className: 'dcm-fixed', title: row.reason }, row.conditional ? '由会话决定' : row.defaultEnabled ? '默认声明' : '默认未声明')
