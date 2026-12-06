@@ -625,6 +625,7 @@ test('the exact live resolver set takes precedence over stale tool-manager fallb
   const state = await (await post({ action: 'state', presetId: 'minimal', sessionId })).json()
   const byName = new Map(state.tools.map(tool => [tool.name, tool]))
   assert.equal(byName.get('tool_list').requestState, 'included', 'the current Agent resolver wins over its stale config snapshot')
+  assert.equal(byName.get('tool_list').available, true, 'the current Agent resolver also supersedes stale fallback availability')
   assert.equal(byName.get('tool_find').requestState, 'excluded')
   assert.equal(state.budget.count, 2)
 })

@@ -247,7 +247,8 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
     const group = sourceInfo.group
     groups.set(tool.name, group)
     const inPreset = defaultByName.has(tool.name)
-    const available = inPreset && editableNames.has(tool.name) && !managerHidden.has(tool.name)
+    const available = inPreset && editableNames.has(tool.name)
+      && (resolvedNames !== undefined || !managerHidden.has(tool.name))
     const conditional = effectiveConditionalNames.has(tool.name)
     const requestable = conditional ? undefined : selected.has(tool.name)
     tools.set(tool.name, {
