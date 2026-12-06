@@ -298,13 +298,17 @@ export async function resolveToolSources(ctx, scope, definitions) {
   for (const { identity, scan } of packages.values()) {
     if (!scan?.complete) continue
     for (const name of scan.names) {
-      if (!result.has(name) || result.get(name).group === 'mcp') continue
+      if (!result.has(name)) continue
       const rows = candidates.get(name) ?? []
       rows.push({ identity, bundle: bundles.find(row => row.name === identity.name) })
       candidates.set(name, rows)
     }
   }
   for (const [name, owners] of candidates) {
+    if (result.get(name)?.evidence === 'mcp-name') {
+      result.set(name, { group: 'unknown', provider: '来源未知', evidence: 'unknown' })
+      continue
+    }
     if (owners.length !== 1) continue
     const { identity, bundle } = owners[0]
     let group

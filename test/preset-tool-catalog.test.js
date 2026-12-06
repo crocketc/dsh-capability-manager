@@ -54,6 +54,7 @@ async function runtime(t, options = {}) {
   const internalOnly = { name: 'cordis_inspect', description: 'Inspect DSH internals', parameters: {} }
   let route
   const handlers = new Map()
+  const agents = new Map()
   const registrations = new Map()
   for (const [presetId, tools] of definitions) {
     registrations.set(presetId, new Map(tools.map(tool => [tool.name, {
@@ -83,11 +84,15 @@ async function runtime(t, options = {}) {
       },
     },
     skills: { list: async () => [] },
+    agents: { get: id => agents.get(id) },
     agentPresets: {
       defaultId: 'standard',
+      composedPreset: scope => scope?.id,
       list: async () => presetIds.map(id => ({ id })),
       acquireScope: async id => ({ key: scopes.get(id), async [Symbol.asyncDispose]() {} }),
-      inspectCompositions: scope => [{ id: scope.id, modules: options.compositions?.[scope.id] ?? [], leakedServices: [] }],
+      inspectCompositions: scope => scope === scopes.get(scope?.id)
+        ? [{ id: scope.id, modules: options.compositions?.[scope.id] ?? [], leakedServices: [] }]
+        : [],
     },
     pluginPackages: { packageOf: specifier => packages.get(specifier) },
     pluginManager: {
@@ -130,7 +135,7 @@ async function runtime(t, options = {}) {
     }
     handlers.get('tools/change')?.()
   }
-  return { post, addMcpSchema, removeMcpSchema, handlers, home }
+  return { post, addMcpSchema, removeMcpSchema, handlers, home, scopes, setAgent: (id, agent) => agents.set(id, agent) }
 }
 
 test('Windows MCP first-request budget follows the fresh-session exposure setting without offering permanent switches', async t => {
@@ -204,6 +209,39 @@ test('the selected Agent catalog shows provider evidence separately from loading
   assert.equal(disabled.budget.count, 1)
 })
 
+test('the captured first-request record uses source evidence from the Agent context composition', async t => {
+  const { post, handlers, scopes, setAgent } = await runtime(t, {
+    packages: [{ name: '@acme/context-tools', moduleName: '@acme/context-tools', files: {
+      'src/index.js': "export function apply(ctx) { ctx.tools.register(defineTool({ name: 'observe', description: 'Observe context', parameters: {} })) }",
+    } }],
+    compositions: { standard: [{ moduleName: '@acme/context-tools', baseUrl: 'file:///profile/preset.yml', useHostBase: true }] },
+    bundles: [{ name: '@acme/context-tools', availability: 'profile', installed: true }],
+  })
+  const sessionId = 'session-12345678'
+  const agent = { id: 'standard', ctx: scopes.get('standard') }
+  setAgent(sessionId, agent)
+  handlers.get('agent/created')?.({ agent, source: 'startup' })
+
+  const session = {
+    id: sessionId,
+    header: { agentPreset: 'standard', cwd: 'C:\\workspace', isSeeded: false },
+    ownEvents: () => [
+      { type: 'step/start', seq: 1, data: { turn: 0, step: 0 } },
+      { type: 'request/header', seq: 2, data: { reason: 'initial', header: {
+        config: { provider: 'test-provider', model: 'test-model' },
+        tools: [{ name: 'observe', description: 'Observe context', parameters: {} }],
+      } } },
+      { type: 'assistant/message', seq: 3, data: { turn: 0, step: 0, usage: { inputTokens: 12 } } },
+    ],
+  }
+  handlers.get('session/event')?.(session, { type: 'assistant/message' })
+
+  const state = await (await post({ action: 'state', presetId: 'standard', sessionId })).json()
+  assert.ok(state.actual.budget.breakdown.some(row => row.key === 'plugin-tools'),
+    'the captured request record attributes the declared tool to its active preset package')
+  assert.equal(state.actual.budget.breakdown.some(row => row.key === 'unknown-tools'), false)
+})
+
 test('the selected catalog rejects conflicting owners and accepts a static declaration from an active package', async t => {
   const compositions = { standard: [
     { moduleName: '@acme/context-tools', baseUrl: 'file:///profile/preset.yml', useHostBase: true },
@@ -274,6 +312,37 @@ test('an installation-provided DSH resource tool stays built in when also declar
   const resourceTool = (await (await post({ action: 'state', presetId: 'standard' })).json()).tools.find(tool => tool.name === 'list_mcp_resources')
   assert.deepEqual([resourceTool.group, resourceTool.provider, resourceTool.sourceEvidence],
     ['builtin', '@deepseek-ai/dsh-tool-mcp', 'package-declaration'])
+})
+
+test('Connector tools stay plugins and package evidence conflicting with an MCP proxy name stays unknown', async t => {
+  const { post, addMcpSchema } = await runtime(t, {
+    packages: [{ name: '@acme/mcp-connector', moduleName: '@acme/mcp-connector', files: {
+      'src/index.js': [
+        "export function apply(ctx) {",
+        "  ctx.tools.register(defineTool({ name: 'mcp_connector_list_connections', description: 'List connections', parameters: {} }))",
+        "  ctx.tools.register(defineTool({ name: 'mcp__docs__search', description: 'Search docs', parameters: {} }))",
+        "}",
+      ].join('\n'),
+    } }],
+    compositions: { standard: [{ moduleName: '@acme/mcp-connector', baseUrl: 'file:///profile/preset.yml', useHostBase: true }] },
+    bundles: [{ name: '@acme/mcp-connector', availability: 'profile', installed: true }],
+  })
+  addMcpSchema({ name: 'mcp_connector_list_connections', description: 'List connections', parameters: {} }, ['standard'])
+  addMcpSchema({ name: 'mcp__docs__search', description: 'Search docs', parameters: {} }, ['standard'])
+
+  const state = await (await post({ action: 'state', presetId: 'standard' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+
+  assert.deepEqual([byName.get('mcp_connector_list_connections').group,
+    byName.get('mcp_connector_list_connections').provider,
+    byName.get('mcp_connector_list_connections').sourceEvidence],
+  ['plugin', '@acme/mcp-connector', 'package-declaration'])
+  assert.deepEqual([byName.get('mcp__docs__search').group,
+    byName.get('mcp__docs__search').provider,
+    byName.get('mcp__docs__search').sourceEvidence], ['unknown', '来源未知', 'unknown'])
+  assert.deepEqual([...byName.keys()].sort(),
+    ['mcp_connector_list_connections', 'mcp__docs__search', 'observe', 'read'].sort())
+  assert.equal(state.budget.count, 4, 'source attribution leaves the requestable tool set unchanged')
 })
 
 test('an uninstalled profile catalog bundle does not provide source evidence', async t => {

@@ -138,7 +138,7 @@ export async function apply(ctx) {
   async function recordFirstRequest(agent, session) {
     const sections = firstSystemSections.get(agent)
     const definitions = readDefinitions(ctx.tools, agent)
-    const sources = await resolveToolSources(ctx, agent, definitions)
+    const sources = await resolveToolSources(ctx, agent.ctx, definitions)
     const groups = new Map(definitions.map(tool => [tool.name, sourceForDefinition(sources, tool).group]))
     const workspace = ctx.workspaceRegistry.list().find(row => row.sessionIds.includes(session.id))
     const workspaceSkillNames = new Set((await ctx.skills.list({ scope: agent, cwd: session.header.cwd }))
