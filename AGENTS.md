@@ -16,7 +16,8 @@
 ## 发布与收录
 
 - **同步**指将插件源码提交并推送到本项目自己的 GitHub 仓库；常规发布不要求创建 GitHub Release 或 Tag。
-- **发布**指升级 npm 包版本并发布到 npm。版本发布状态以 npm 为准；新功能发布必须使用新版本号，并在发布前确定版本号。
+- **发布**指升级 npm 包版本并发布到 npm。新功能发布使用预先确定的新版本号；本项目通过 GitHub Actions 的 npm Trusted Publishing（OIDC）发布，publisher 绑定 npm 包、GitHub owner/repository 和 workflow 文件，不在仓库或工作流中保存长期 npm 发布令牌。配置允许直接执行 `npm publish`；默认不授予 `npm dist-tag`，确需由工作流管理 dist-tag 时再单独启用。
+- **发布验收**在版本源码提交并同步到 `main` 后触发发布 workflow；workflow 全部成功，且 npm 官方 registry 查询到目标版本、`latest` 指向该版本，才算发布完成。`package.json` 和 README 中的版本号描述源码或包内容，不单独证明已发布。
 - **市场收录**指向 `awesome-dsh-plugin` 的 `data/plugins/` 提交插件条目 PR；不要向 `dsh-market` 应用仓库提交插件条目。目录合并后会自动同步到 dsh-market。
 - 常规交付顺序：同步源码 → 发布 npm 包 → 提交市场目录 PR。
 
@@ -27,6 +28,6 @@
 - 在规则提案等待确认时，继续已授权且不受影响的工作。
 - 优先修订或合并条目，把功能细节放在按需查阅的文档中。
 - 开发文档按目标版本编号：迭代决策记录使用 `docs/<version>-decisions.md`；需要独立实施规格时使用 `docs/<version>-spec.md`。版本发布后，将对应文档归档为 `docs/archive/<version>-decisions.md` 和 `docs/archive/<version>-spec.md`；没有独立规格时只归档决策记录。
-- npm `latest` 是版本是否已发布的依据。当前迭代决策文档应链接此前已发布版本的归档；发布后完成归档，并新建下一目标版本的决策文档。`package.json` 和 README 中的版本号用于描述源码或包内容，不单独证明 npm 已发布。
+- 当前迭代决策文档应链接此前已发布版本的归档；发布后完成归档，并新建下一目标版本的决策文档。
 - 首版验收后与用户复核是否需要补充工程与验收约定。
 
