@@ -14,4 +14,4 @@
 - [x] 关闭的工具不出现在原生请求声明中，也不能执行；来源识别不改变既有开关效果。
 - [x] 工具数量按实际工具名精确核对；token 仍按实际注入文本估算，并与服务商报告输入量分开。
 
-> 隔离 rc.5 预设夹具已逐项比较预算和同一 Agent 发给 mock LLM adapter 的请求集合；真实 Web/Desktop 的 `request/header` 捕获尚未取得，因此该验收项保持未完成。
+> 决策文档记录了 Connector 删除后的 Web 15/Desktop 16 项历史请求捕获；隔离 rc.5 预设夹具也逐项比较了预算与同一 Agent 发给 mock LLM adapter 的请求集合。但尚未在 Web 和 Desktop 安装 0.4.2、保持相同条件，并把预算与实际 `request/header` 逐项比较，因此该验收项保持未完成。
