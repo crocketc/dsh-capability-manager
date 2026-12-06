@@ -198,6 +198,8 @@ try {
       handles.push(handle)
       const agent = handle.agent
       assert.equal(ctx.agentPresets.composedPreset(agent.ctx), presetId, `${presetId}: the actual Agent joined this registry composition`)
+      const nativePreview = await post({ action: 'state', presetId, sessionId })
+      const previewNames = nativePreview.tools.filter(tool => tool.requestable).map(tool => tool.name).sort()
       const firstTurnStart = capturedRequests.length
       agent.followup({ content: [{ type: 'text', text: `Inspect ${presetId} request composition.` }], source: { kind: 'user' } })
       await agent.whenIdle()
@@ -206,6 +208,10 @@ try {
       assert.equal(firstTurnAgentRequests.length, 1, `${presetId}: first followup produces exactly one tool-bearing Agent request`)
       assert.equal(capturedRequests.filter(isAgentRequest).length, expectedAgentRequests, `${presetId}: captured first requests reach ${expectedAgentRequests} across the preset Agents exercised so far`)
       assertCapturedRequest(presetId, firstTurnAgentRequests[0], 1)
+      if (presetId !== 'ptc') {
+        assert.deepEqual(previewNames, firstTurnAgentRequests[0].tools.map(tool => tool.name).sort(),
+          `${presetId}: live-session native budget declarations match the same Agent's first captured request`)
+      }
       const { actual } = await post({ action: 'state', presetId, sessionId })
       assert.equal(actual?.inputTokens, 1234, `${presetId}: actual record retains reported input usage`)
       assert.equal(actual.provider, 'fixture')

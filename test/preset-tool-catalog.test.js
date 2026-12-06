@@ -5,13 +5,30 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { apply } from '../src/index.js'
 
+const toolManagerPackage = {
+  name: 'dsh-tool-manager', moduleName: 'dsh-tool-manager', version: '1.6.0',
+  files: { 'dist/index.js': `
+    export function apply(ctx) {
+      const tools = ctx.tools
+      tools.register({ name: 'tool_list', description: 'List groups', parameters: {} })
+      tools.register({ name: 'tool_find', description: 'Find a tool', parameters: {} })
+    }
+  ` },
+}
+const activeToolManager = [{ moduleName: 'dsh-tool-manager', enabled: true, fiberPhase: 'active' }]
+const installedToolManager = [{ name: 'dsh-tool-manager', availability: 'profile', installed: true }]
+
 async function runtime(t, options = {}) {
   const home = await mkdtemp(join(tmpdir(), 'dsh-capability-catalog-'))
   const previous = process.env.DSH_HOME
+  const previousConfig = process.env.DSH_TOOL_MANAGER_CONFIG
   process.env.DSH_HOME = home
+  delete process.env.DSH_TOOL_MANAGER_CONFIG
   t.after(async () => {
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
+    if (previousConfig === undefined) delete process.env.DSH_TOOL_MANAGER_CONFIG
+    else process.env.DSH_TOOL_MANAGER_CONFIG = previousConfig
     await rm(home, { recursive: true, force: true })
   })
 
@@ -27,7 +44,7 @@ async function runtime(t, options = {}) {
       await mkdir(dirname(file), { recursive: true })
       await writeFile(file, source)
     }
-    packages.set(fixture.moduleName, { name: fixture.name, version: '1.0.0', dir, manifestPath: join(dir, 'package.json') })
+    packages.set(fixture.moduleName, { name: fixture.name, version: fixture.version ?? '1.0.0', dir, manifestPath: join(dir, 'package.json') })
   }
   const definitions = new Map([
     ['standard', [
@@ -51,6 +68,14 @@ async function runtime(t, options = {}) {
     ]],
     ['custom', [{ name: 'custom_plugin_tool', description: 'A custom tool', parameters: {}, plugin: 'custom-tools' }]],
   ])
+  for (const [presetId, tools] of Object.entries(options.presetTools ?? {})) {
+    definitions.get(presetId)?.push(...tools)
+  }
+  if (options.toolManagerConfigText !== undefined) {
+    await writeFile(join(home, 'tool-manager.json'), options.toolManagerConfigText)
+  } else if (options.toolManagerConfig !== undefined) {
+    await writeFile(join(home, 'tool-manager.json'), JSON.stringify(options.toolManagerConfig))
+  }
   const internalOnly = { name: 'cordis_inspect', description: 'Inspect DSH internals', parameters: {} }
   let route
   const handlers = new Map()
@@ -73,6 +98,7 @@ async function runtime(t, options = {}) {
   const ctx = {
     tools: {
       getAll(scope) { return scope ? definitions.get(scope.id) ?? [] : [...definitions.values()].flat().concat(internalOnly) },
+      ...(options.resolveTools ? { async resolve(input) { return options.resolveTools(input, definitions) } } : {}),
       view(scope) {
         const tools = scope ? definitions.get(scope.id) ?? [] : [...definitions.values()].flat()
         return { visible: new Map(tools.map(tool => [tool.name, tool])), registrations: registrations.get(scope?.id) ?? new Map() }
@@ -107,11 +133,12 @@ async function runtime(t, options = {}) {
     on: (event, handler) => handlers.set(event, handler),
     effect: create => create(),
     systemPrompt: {
-      async assemble({ scope, toolStep }) {
+      async assemble({ scope, toolStep, toolSet }) {
         const sections = scope.id === 'ptc'
           ? [{ name: 'tools:sdk', text: sdkText(definitions.get('ptc').filter(tool => tool.name !== 'run_code' && toolStep.declares(tool))), interpolate: false }]
           : []
-        return { sections, contexts: [], variables: {}, tools: toolStep.declarations }
+        const tools = toolSet ? [...toolSet.view(scope).values()] : toolStep.declarations
+        return { sections, contexts: [], variables: {}, tools }
       },
     },
   }
@@ -439,4 +466,207 @@ test('a schema registered only in another preset stays outside the selected cata
 
   const standard = await (await post({ action: 'state', presetId: 'standard' })).json()
   assert.equal(standard.tools.some(tool => tool.name === 'mcp__calendar__events'), false)
+})
+
+test('the minimal native budget excludes tool-manager discovery tools with no active on-demand groups', async t => {
+  const { post } = await runtime(t, {
+    packages: [toolManagerPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfig: { presets: { minimal: { disabled: [], groups: [] } } },
+    presetTools: { minimal: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'tool_find', description: 'Find a tool group', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.equal(state.budget.count, 1)
+  assert.equal(byName.get('tool_list').requestable, false)
+  assert.equal(byName.get('tool_find').requestable, false)
+  assert.deepEqual([byName.get('tool_list').requestState, byName.get('tool_find').requestState], ['excluded', 'excluded'])
+})
+
+test('discovery-like names do not activate tool-manager rules without package evidence', async t => {
+  const { post } = await runtime(t, {
+    presetTools: { minimal: [
+      { name: 'tool_list', description: 'A custom list tool', parameters: {} },
+      { name: 'tool_find', description: 'A custom search tool', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.deepEqual([byName.get('tool_list').requestState, byName.get('tool_find').requestState], ['included', 'included'])
+  assert.deepEqual([byName.get('tool_list').group, byName.get('tool_find').group], ['unknown', 'unknown'])
+})
+
+test('a matching session without a resolver-backed tool set marks the native estimate conditional', async t => {
+  const { post, setAgent, scopes } = await runtime(t)
+  const sessionId = 'session-12345678'
+  setAgent(sessionId, {
+    id: sessionId,
+    ctx: scopes.get('minimal'),
+    model: { current: () => ({ provider: 'fixture', model: 'fixture' }) },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal', sessionId })).json()
+  assert.ok(state.tools.every(tool => tool.requestState === 'conditional'))
+  assert.equal(state.budget.count, 0)
+})
+
+test('the exact live resolver set takes precedence over stale tool-manager fallback state', async t => {
+  const { post, setAgent, scopes } = await runtime(t, {
+    packages: [toolManagerPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfig: { presets: { minimal: { disabled: [], groups: [] } } },
+    presetTools: { minimal: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'tool_find', description: 'Find a tool group', parameters: {} },
+    ] },
+    resolveTools: async ({ agent }, definitions) => {
+      const admitted = new Map(definitions.get('minimal')
+        .filter(tool => tool.name !== 'tool_find').map(tool => [tool.name, tool]))
+      return { view: scope => scope === agent ? admitted : new Map(), dispose() {} }
+    },
+  })
+  const sessionId = 'session-12345678'
+  setAgent(sessionId, {
+    id: sessionId,
+    ctx: scopes.get('minimal'),
+    model: { current: () => ({ provider: 'fixture', model: 'fixture' }) },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal', sessionId })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.equal(byName.get('tool_list').requestState, 'included', 'the current Agent resolver wins over its stale config snapshot')
+  assert.equal(byName.get('tool_find').requestState, 'excluded')
+  assert.equal(state.budget.count, 2)
+})
+
+test('ordinary on-demand groups expose tool_list and keep tool_find out of the native request', async t => {
+  const { post } = await runtime(t, {
+    packages: [toolManagerPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfig: { presets: { minimal: { disabled: [], groups: [{ name: 'helpers', patterns: ['helper_*'] }] } } },
+    presetTools: { minimal: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'tool_find', description: 'Find a tool group', parameters: {} },
+      { name: 'helper_read', description: 'Read helper data', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.equal(byName.get('tool_list').requestState, 'included')
+  assert.deepEqual([byName.get('tool_list').group, byName.get('tool_list').provider, byName.get('tool_list').sourceEvidence],
+    ['plugin', 'dsh-tool-manager', 'package-declaration'])
+  assert.equal(byName.get('tool_find').requestState, 'excluded')
+  assert.equal(byName.get('helper_read').requestState, 'excluded')
+  assert.equal(state.budget.count, 2, 'todo_write and tool_list are declared in the initial native request')
+})
+
+test('MCP on-demand groups expose tool_find as a plugin discovery tool, not an MCP service tool', async t => {
+  const { post } = await runtime(t, {
+    packages: [toolManagerPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfig: { presets: { minimal: { mode: 'mcp', disabled: [], groups: [{ name: 'helpers', patterns: ['helper_*'] }] } } },
+    presetTools: { minimal: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'tool_find', description: 'Find a tool group', parameters: {} },
+      { name: 'helper_read', description: 'Read helper data', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.equal(byName.get('tool_find').requestState, 'included')
+  assert.deepEqual([byName.get('tool_find').group, byName.get('tool_find').provider, byName.get('tool_find').sourceEvidence],
+    ['plugin', 'dsh-tool-manager', 'package-declaration'])
+  assert.equal(byName.get('tool_list').requestState, 'excluded')
+  assert.equal(byName.get('helper_read').requestState, 'excluded', 'on-demand MCP members are fetched through tool_find')
+  assert.equal(state.budget.count, 2, 'todo_write and tool_find are declared in the initial native request')
+})
+
+test('the tool-manager disabled list removes discovery tools from the native budget', async t => {
+  const { post } = await runtime(t, {
+    packages: [toolManagerPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfig: { presets: { minimal: { mode: 'mcp', disabled: ['tool_find'], groups: [] } } },
+    presetTools: { minimal: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'tool_find', description: 'Find a tool group', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal' })).json()
+  const toolFind = state.tools.find(tool => tool.name === 'tool_find')
+  assert.equal(toolFind.requestState, 'excluded')
+  assert.equal(toolFind.group, 'plugin')
+  assert.equal(state.budget.count, 1)
+})
+
+test('a fully group-disabled on-demand set hides its member and does not keep tool_list active', async t => {
+  const { post } = await runtime(t, {
+    packages: [toolManagerPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfig: { presets: { minimal: { disabled: [], groups: [
+      { name: 'helpers', patterns: ['helper_*'], disabled: ['helper_read'] },
+    ] } } },
+    presetTools: { minimal: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'helper_read', description: 'Read helper data', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.deepEqual([byName.get('tool_list').requestState, byName.get('helper_read').requestState], ['excluded', 'excluded'])
+  assert.equal(state.budget.count, 1)
+})
+
+test('a manager discovery name with competing package evidence stays unknown without changing request gates', async t => {
+  const competingPackage = {
+    name: '@fixture/other-tools', moduleName: '@fixture/other-tools',
+    files: { 'src/index.js': `export function apply(ctx) { ctx.tools.register({ name: 'tool_find', description: 'Other finder', parameters: {} }) }` },
+  }
+  const { post } = await runtime(t, {
+    packages: [toolManagerPackage, competingPackage],
+    plugins: [
+      ...activeToolManager,
+      { moduleName: '@fixture/other-tools', enabled: true, fiberPhase: 'active' },
+    ],
+    bundles: [
+      ...installedToolManager,
+      { name: '@fixture/other-tools', availability: 'profile', installed: true },
+    ],
+    toolManagerConfig: { presets: { minimal: { mode: 'mcp', disabled: [], groups: [] } } },
+    presetTools: { minimal: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'tool_find', description: 'Find a tool group', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal' })).json()
+  const toolFind = state.tools.find(tool => tool.name === 'tool_find')
+  assert.equal(toolFind.requestState, 'included', 'the verified manager policy still resolves the request gate')
+  assert.deepEqual([toolFind.group, toolFind.provider, toolFind.sourceEvidence], ['unknown', '来源未知', 'unknown'])
+})
+
+test('an unreadable active tool-manager policy leaves its potentially affected native declarations conditional', async t => {
+  const { post } = await runtime(t, {
+    packages: [toolManagerPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfigText: '{',
+    presetTools: { minimal: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'tool_find', description: 'Find a tool group', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.deepEqual([byName.get('todo_write').requestState, byName.get('tool_list').requestState, byName.get('tool_find').requestState],
+    ['conditional', 'conditional', 'conditional'])
+  assert.equal(state.budget.count, 0, 'uncertain declarations are not counted as a definite request budget')
 })

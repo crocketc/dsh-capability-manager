@@ -91,9 +91,13 @@ export function applyScopedToolVisibility(api, policyForScope) {
     }
     patched[stepFilterMark] = true
     owner.resolve = patched
-    return () => {
+    const restore = () => {
       if (owner.resolve === patched) owner.resolve = originalResolve
     }
+    // Preserve earlier DSH and tool-manager filters while bypassing only this
+    // plugin's capability-policy projection for a virtual budget draft.
+    restore.resolve = args => originalResolve.apply(api, [args])
+    return restore
   }
 
   // Compatibility with Hosts whose tool API exposes a shared scope view.
@@ -202,33 +206,60 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings) {
 
 export async function preview(ctx, facts, policy, _globalDefinitions, declarations, sources) {
   const { legacy, defaults, requestableNames = new Set(defaults.map(tool => tool.name)), editableNames = requestableNames, conditionalNames, ptcSection, ptc, runCode, skills, supportsSkills, scope, model } = facts
-  const defaultByName = new Map(defaults.map(tool => [tool.name, tool]))
+  const assemblyScope = facts.previewScope ?? scope
+  const resolvedView = facts.resolvedToolSet?.view?.(assemblyScope)
+  const resolvedNames = resolvedView instanceof Map ? new Set(resolvedView.keys()) : undefined
+  const managerHidden = facts.toolManagerPolicy?.hiddenNames ?? new Set()
+  const nativeNames = resolvedNames ?? new Set([...requestableNames].filter(name => !managerHidden.has(name)))
+  const managerConditional = resolvedNames ? new Set() : (facts.toolManagerPolicy?.conditionalNames ?? new Set())
+  const effectiveConditionalNames = resolvedNames
+    ? new Set()
+    : new Set([...(conditionalNames ?? []), ...managerConditional])
+  const definitions = [...defaults]
+  if (resolvedView) {
+    const known = new Set(definitions.map(tool => tool.name))
+    for (const [name, tool] of resolvedView) if (!known.has(name)) definitions.push(tool)
+  }
+  const defaultByName = new Map(definitions.map(tool => [tool.name, tool]))
   const fixed = name => reservedTools.has(name)
-  const selected = new Map(defaults.filter(tool => requestableNames.has(tool.name) && (fixed(tool.name) || !editableNames.has(tool.name) || toolEnabled(policy, tool.name, true))).map(tool => [tool.name, tool]))
+  const selected = new Map(definitions.filter(tool => nativeNames.has(tool.name)
+    && !effectiveConditionalNames.has(tool.name)
+    && (fixed(tool.name) || !editableNames.has(tool.name) || toolEnabled(policy, tool.name, true))).map(tool => [tool.name, tool]))
   const exposed = [...selected.values()]
   const map = new Map(exposed.map(tool => [tool.name, tool]))
-  const legacySet = { view: key => key === scope ? map : new Map() }
+  const legacySet = { view: key => key === assemblyScope ? map : new Map() }
   const transport = defaultByName.get('run_code')
-  const step = { agent: scope, declarations: ptc ? [transport] : exposed, declares: tool => tool === transport || map.get(tool.name) === tool }
+  const step = { agent: assemblyScope, declarations: ptc ? [transport] : exposed, declares: tool => tool === transport || map.get(tool.name) === tool }
+  let previewSet
+  if (resolvedView) {
+    const selectedNames = new Set(selected.keys())
+    previewSet = {
+      dispose() {},
+      view: key => key === assemblyScope
+        ? new Map([...resolvedView].filter(([name]) => selectedNames.has(name)))
+        : new Map(),
+    }
+  }
   const assembly = await ctx.systemPrompt.assemble({
-    scope, modelSelection: model, ...(legacy ? { toolSet: legacySet } : { toolStep: step }),
+    scope: assemblyScope, modelSelection: model,
+    ...(previewSet ? { toolSet: previewSet } : legacy ? { toolSet: legacySet } : { toolStep: step }),
   })
   const tools = new Map()
   const groups = new Map()
-  for (const tool of defaults) {
+  for (const tool of definitions) {
     if (tools.has(tool.name)) continue
     const sourceInfo = sourceForDefinition(sources, tool)
     const group = sourceInfo.group
     groups.set(tool.name, group)
     const inPreset = defaultByName.has(tool.name)
     const available = inPreset && editableNames.has(tool.name)
-    const conditional = conditionalNames?.has(tool.name) ?? false
+    const conditional = effectiveConditionalNames.has(tool.name)
     const requestable = conditional ? undefined : selected.has(tool.name)
     tools.set(tool.name, {
       name: tool.name, description: tool.description, group, provider: sourceInfo.provider, source: sourceInfo.provider,
       sourceEvidence: sourceInfo.evidence, loaded: inPreset, requestable,
       requestState: conditional ? 'conditional' : requestable ? 'included' : 'excluded',
-      available, conditional, defaultEnabled: inPreset && requestableNames.has(tool.name), enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
+      available, conditional, defaultEnabled: inPreset && nativeNames.has(tool.name) && !conditional, enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
       reason: available ? undefined : inPreset
         ? '受 DSH 门控或延迟暴露影响，无法保证开关与请求声明一致'
         : '当前预设无法单独挂载此工具',
