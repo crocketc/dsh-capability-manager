@@ -6,153 +6,234 @@ import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { boot, loadOverlayPatches, readPluginMeta } from '@deepseek-ai/dsh-app-boot'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { renderToolsSdkPy } from '@deepseek-ai/dsh-tool-executor-ptc'
 import * as capabilityManager from '../../src/index.js'
 import { inspectPreset, preview } from '../../src/host.js'
 import { sdkDeclarations } from '../../src/accounting.js'
+import { estimateTextTokens, measureInitialRequest } from '../../src/measurement.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const home = await mkdtemp(resolve(here, '.tmp-dsh-rc5-presets-'))
-const workspace = await mkdtemp(join(tmpdir(), 'dsh-rc5-agent-workspace-'))
-process.env.DSH_HOME = home
-const config = resolve(home, 'cordis.yml')
-await writeFile(config, '[]\n', 'utf8')
-const mcpControlFile = resolve(home, 'mcp-control.json')
-const mcpCallsFile = resolve(home, 'mcp-calls.txt')
-await writeFile(mcpControlFile, '{}\n', 'utf8')
-await writeFile(mcpCallsFile, '', 'utf8')
-const mcpServerPath = resolve(here, '../dsh-rc5/mcp-stdio-fixture.mjs')
-const mcpPlugin = (serverName = 'fixture_docs') => ({
-  id: `fixture-mcp-${serverName}`,
-  name: '@deepseek-ai/dsh-mcp-client',
-  config: {
-    serverName,
-    transport: 'stdio',
-    command: process.execPath,
-    args: [mcpServerPath],
-    env: { MCP_FIXTURE_CONTROL_FILE: mcpControlFile, MCP_FIXTURE_CALLS_FILE: mcpCallsFile },
-    cwd: here,
-    toolCallTimeoutMs: 5000,
-    startupTimeoutMs: 8000,
-    closeTimeoutMs: 2000,
-    expandTemplates: false,
-    failOnStartupError: true,
-    reconnect: { enabled: false, initialDelayMs: 50, maxDelayMs: 100, maxAttempts: 1 },
-  },
-})
-const windowsMode = process.env.DCM_WINDOWS_MCP_MODE
-const windowsEntry = windowsMode && import.meta.resolve('dsh-windows-mcp')
-const windowsSettings = { autoCheckUpdates: false, defaultGrant: windowsMode !== 'off', lazyTools: windowsMode !== 'direct' }
-const windowsNames = windowsMode === 'direct' ? ['mcp__windows__lookup', 'mcp__windows__search']
-  : windowsMode === 'lazy' ? ['windows_desktop'] : []
-const windowsTools = ['mcp__windows__lookup', 'mcp__windows__search', 'windows_desktop']
-const windowsOverlay = windowsEntry ? [{ insert: [mcpPlugin('windows'), {
-  id: 'fixture-windows-mcp', name: windowsEntry,
-}] }] : []
-if (windowsEntry) {
-  assert.ok(['off', 'lazy', 'direct'].includes(windowsMode))
-  await writeFile(resolve(home, 'dsh-windows-mcp.settings.json'), JSON.stringify({ plugin: windowsSettings }))
-}
-globalThis.__dshPresetFixtureCalls = []
-await writeFile(resolve(home, 'fixture-tools.mjs'), `
-const output = {
-  schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
-  render: () => [],
-}
-export const name = 'fixture-tools'
-export const inject = ['tools']
-export function apply(ctx) {
-  for (const name of ['fixture_enabled', 'fixture_disabled']) {
-    ctx.tools.register({
-      name,
-      description: 'Deterministic rc.5 preset fixture tool.',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-      output,
-      execute: async () => {
-        globalThis.__dshPresetFixtureCalls.push(name)
-        return { ok: true }
-      },
-    })
-  }
-}
-`, 'utf8')
-const basePatch = loadOverlayPatches('fixture', resolve(here, 'node_modules/@deepseek-ai/dsh-base/cordis.patch.yml'))
-const webPatch = loadOverlayPatches('fixture', resolve(here, 'node_modules/@deepseek-ai/dsh-web-app/cordis.patch.yml'))
-const presetLayers = ['standard', 'ptc', 'minimal', 'cordis'].map(name => ({
-  name,
-  patches: loadOverlayPatches('fixture', resolve(here, `node_modules/@deepseek-ai/dsh-web-app/presets/${name}.patch.yml`)),
-}))
-for (const { name, patches } of presetLayers) {
-  const declaration = patches.flatMap(patch => patch.insert ?? []).find(row => row.name === '@deepseek-ai/dsh-agent-preset' && row.config?.id === name)
-  assert.ok(declaration, `${name}: shipped patch contains its real preset declaration`)
-  declaration.config.plugins.push({ id: 'fixture-tools', name: './fixture-tools.mjs' }, mcpPlugin())
-}
-const presets = presetLayers.flatMap(({ patches }) => patches)
-const standard = presets.flatMap(patch => patch.insert ?? []).find(row => row.config?.id === 'standard')
-presets.push({ id: standard.id, config: {
-  ...standard.config,
-  plugins: standard.config.plugins.map(plugin => plugin.id === 'tool-fs'
-    ? { ...plugin, config: { ...plugin.config, applyPatch: true } } : plugin),
-} })
-presets.push({ insert: [{
-  id: 'preset-fixture-custom',
-  name: '@deepseek-ai/dsh-agent-preset',
-  config: {
-    id: 'custom',
-    order: 5,
-    plugins: [{ id: 'fixture-tools', name: './fixture-tools.mjs' }, mcpPlugin()],
-  },
-}] })
-const transportOnly = [
-  { id: 'webserver', disabled: true },
-  { id: 'web-runtime', disabled: true },
-  { id: 'connection', disabled: true },
-]
+let workspace
 let ctx
 let disposeAdapter
 const handles = []
-const capturedRequests = []
-const disabledTools = ['fixture_disabled', 'mcp__fixture_docs__lookup']
-const expectedExecutions = []
-let expectedAgentRequests = 0
-
-class FixtureAdapter extends LlmAdapter {
-  async *stream(options) {
-    capturedRequests.push({
-      provider: options.provider,
-      model: options.model,
-      messages: structuredClone(options.messages),
-      tools: structuredClone(options.tools ?? []),
-    })
-    yield { type: 'block-start', index: 0, blockType: 'text' }
-    yield { type: 'text-delta', index: 0, text: 'ok' }
-    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
-    yield { type: 'usage', usage: { inputTokens: 1234, outputTokens: 2 } }
-    yield { type: 'finish', reason: { kind: 'stop' } }
-  }
-}
-
-function assertCapturedRequest(presetId, request, turn) {
-  assert.equal(request.provider, 'fixture', `${presetId} turn ${turn}: provider route is captured`)
-  assert.equal(request.model, 'fixture', `${presetId} turn ${turn}: selected model is captured`)
-  const names = request.tools.map(tool => tool.name)
-  if (presetId === 'ptc') {
-    assert.deepEqual(names, ['run_code'], `${presetId} turn ${turn}: the actual request exposes only run_code`)
-    const messageText = JSON.stringify(request.messages)
-    assert.ok(messageText.includes('fixture_enabled'), `${presetId} turn ${turn}: actual request messages declare the enabled PTC SDK binding`)
-    assert.ok(!messageText.includes('fixture_disabled'), `${presetId} turn ${turn}: actual request messages omit the disabled PTC SDK binding`)
-    assert.ok(messageText.includes('mcp__fixture_docs__search'), `${presetId} turn ${turn}: actual request messages declare the enabled stdio MCP SDK binding`)
-    assert.ok(!messageText.includes('mcp__fixture_docs__lookup'), `${presetId} turn ${turn}: actual request messages omit the disabled stdio MCP SDK binding`)
-  } else {
-    assert.ok(names.includes('fixture_enabled'), `${presetId} turn ${turn}: actual request declares the enabled tool`)
-    assert.ok(!names.includes('fixture_disabled'), `${presetId} turn ${turn}: actual request omits the disabled tool`)
-    assert.ok(names.includes('mcp__fixture_docs__search'), `${presetId} turn ${turn}: actual request declares the enabled stdio MCP schema`)
-    assert.ok(!names.includes('mcp__fixture_docs__lookup'), `${presetId} turn ${turn}: actual request omits the disabled stdio MCP schema`)
-  }
-}
-
-const isAgentRequest = request => request.tools.some(tool => tool.name === 'run_code' || tool.name === 'fixture_enabled' || tool.name === 'mcp__fixture_docs__search')
 
 try {
+  workspace = await mkdtemp(join(tmpdir(), 'dsh-rc5-agent-workspace-'))
+  process.env.DSH_HOME = home
+  const config = resolve(home, 'cordis.yml')
+  await writeFile(config, '[]\n', 'utf8')
+  const mcpControlFile = resolve(home, 'mcp-control.json')
+  const mcpCallsFile = resolve(home, 'mcp-calls.txt')
+  await writeFile(mcpControlFile, '{}\n', 'utf8')
+  await writeFile(mcpCallsFile, '', 'utf8')
+  const mcpServerPath = resolve(here, '../dsh-rc5/mcp-stdio-fixture.mjs')
+  const mcpPlugin = (serverName = 'fixture_docs') => ({
+    id: `fixture-mcp-${serverName}`,
+    name: '@deepseek-ai/dsh-mcp-client',
+    config: {
+      serverName,
+      transport: 'stdio',
+      command: process.execPath,
+      args: [mcpServerPath],
+      env: { MCP_FIXTURE_CONTROL_FILE: mcpControlFile, MCP_FIXTURE_CALLS_FILE: mcpCallsFile },
+      cwd: here,
+      toolCallTimeoutMs: 5000,
+      startupTimeoutMs: 8000,
+      closeTimeoutMs: 2000,
+      expandTemplates: false,
+      failOnStartupError: true,
+      reconnect: { enabled: false, initialDelayMs: 50, maxDelayMs: 100, maxAttempts: 1 },
+    },
+  })
+  const windowsMode = process.env.DCM_WINDOWS_MCP_MODE
+  const windowsEntry = windowsMode && import.meta.resolve('dsh-windows-mcp')
+  const windowsSettings = { autoCheckUpdates: false, defaultGrant: windowsMode !== 'off', lazyTools: windowsMode !== 'direct' }
+  const windowsNames = windowsMode === 'direct' ? ['mcp__windows__lookup', 'mcp__windows__search']
+    : windowsMode === 'lazy' ? ['windows_desktop'] : []
+  const windowsTools = ['mcp__windows__lookup', 'mcp__windows__search', 'windows_desktop']
+  const windowsOverlay = windowsEntry ? [{ insert: [mcpPlugin('windows'), {
+    id: 'fixture-windows-mcp', name: windowsEntry,
+  }] }] : []
+  if (windowsEntry) {
+    assert.ok(['off', 'lazy', 'direct'].includes(windowsMode))
+    await writeFile(resolve(home, 'dsh-windows-mcp.settings.json'), JSON.stringify({ plugin: windowsSettings }))
+  }
+  globalThis.__dshPresetFixtureCalls = []
+  await writeFile(resolve(home, 'fixture-tools.mjs'), `
+  const output = {
+    schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
+    render: () => [],
+  }
+  export const name = 'fixture-tools'
+  export const inject = ['tools']
+  export function apply(ctx) {
+    for (const name of ['fixture_enabled', 'fixture_disabled']) {
+      ctx.tools.register({
+        name,
+        description: 'Deterministic rc.5 preset fixture tool.',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        output,
+        execute: async () => {
+          globalThis.__dshPresetFixtureCalls.push(name)
+          return { ok: true }
+        },
+      })
+    }
+  }
+  `, 'utf8')
+  const basePatch = loadOverlayPatches('fixture', resolve(here, 'node_modules/@deepseek-ai/dsh-base/cordis.patch.yml'))
+  const webPatch = loadOverlayPatches('fixture', resolve(here, 'node_modules/@deepseek-ai/dsh-web-app/cordis.patch.yml'))
+  const presetLayers = ['standard', 'ptc', 'minimal', 'cordis'].map(name => ({
+    name,
+    patches: loadOverlayPatches('fixture', resolve(here, `node_modules/@deepseek-ai/dsh-web-app/presets/${name}.patch.yml`)),
+  }))
+  for (const { name, patches } of presetLayers) {
+    const declaration = patches.flatMap(patch => patch.insert ?? []).find(row => row.name === '@deepseek-ai/dsh-agent-preset' && row.config?.id === name)
+    assert.ok(declaration, `${name}: shipped patch contains its real preset declaration`)
+    declaration.config.plugins.push({ id: 'fixture-tools', name: './fixture-tools.mjs' }, mcpPlugin())
+  }
+  const presets = presetLayers.flatMap(({ patches }) => patches)
+  const standard = presets.flatMap(patch => patch.insert ?? []).find(row => row.config?.id === 'standard')
+  presets.push({ id: standard.id, config: {
+    ...standard.config,
+    plugins: standard.config.plugins.map(plugin => plugin.id === 'tool-fs'
+      ? { ...plugin, config: { ...plugin.config, applyPatch: true } } : plugin),
+  } })
+  presets.push({ insert: [{
+    id: 'preset-fixture-custom',
+    name: '@deepseek-ai/dsh-agent-preset',
+    config: {
+      id: 'custom',
+      order: 5,
+      plugins: [{ id: 'fixture-tools', name: './fixture-tools.mjs' }, mcpPlugin()],
+    },
+  }] })
+  const transportOnly = [
+    { id: 'webserver', disabled: true },
+    { id: 'web-runtime', disabled: true },
+    { id: 'connection', disabled: true },
+  ]
+  const capturedRequests = []
+  const disabledTools = ['fixture_disabled', 'mcp__fixture_docs__lookup']
+  const expectedExecutions = []
+  let expectedAgentRequests = 0
+
+  function verifyPythonSdkParser() {
+    const pythonSdk = renderToolsSdkPy([
+      { name: 'lookup', description: 'Find a value by key.', parameters: {
+        type: 'object', properties: { query: {
+          type: 'object', properties: { phrase: { type: 'string' } }, required: ['phrase'], additionalProperties: false,
+        } }, required: ['query'], additionalProperties: false,
+      }, output: {
+        type: 'object', properties: { value: {
+          type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false,
+        } }, required: ['value'], additionalProperties: false,
+      } },
+      { name: 'mcp__fixture_docs__search', description: 'Search the fixture documents.', parameters: {
+        type: 'object', properties: { phrase: { type: 'string' } }, required: ['phrase'], additionalProperties: false,
+      }, output: {
+        type: 'object', properties: { hits: { type: 'array', items: { type: 'string' } } }, required: ['hits'], additionalProperties: false,
+      } },
+      { name: 'odd-name', description: 'Exercise the Python comment declaration for exotic names.', parameters: {
+        type: 'object', properties: { value: { type: 'string' } }, additionalProperties: false,
+      } },
+    ])
+    const pythonDeclarations = sdkDeclarations(pythonSdk, new Map([
+      ['lookup', 'builtin'], ['mcp__fixture_docs__search', 'mcp'], ['odd-name', 'plugin'],
+    ]))
+    const expectedPythonNames = ['lookup', 'mcp__fixture_docs__search', 'odd-name']
+    assert.deepEqual([...new Set(pythonDeclarations.map(item => item.name))].sort(), expectedPythonNames,
+      'the PTC budget parser recognizes SDK methods and exotic tool names from the pinned Python renderer')
+    assert.ok(pythonDeclarations.every(item => pythonSdk.includes(item.text)),
+      'Python per-tool TypedDict and Protocol fragments come from the rendered SDK text')
+    const pythonNames = [...new Set(pythonDeclarations.map(item => item.name))]
+    const pythonMeasured = measureInitialRequest({
+      request: { header: { reason: 'initial', startsSeries: true }, turn: 0, step: 0 },
+      tools: [
+        ...pythonNames.map(name => ({
+          name,
+          source: name === 'lookup' ? 'dsh' : name === 'mcp__fixture_docs__search' ? 'mcp' : 'plugin',
+          mode: 'ptc',
+        })),
+        { name: 'run_code', source: 'dsh', mode: 'run-code', schema: { name: 'run_code' } },
+      ],
+      ptcSdk: { text: pythonSdk, declarations: pythonDeclarations },
+    })
+    assert.equal(pythonMeasured.ptc.sdkTokens, estimateTextTokens(pythonSdk), 'the Python SDK section is measured once')
+    assert.equal(pythonMeasured.ptc.sharedTokens
+      + Object.values(pythonMeasured.ptc.tools).reduce((total, tokens) => total + tokens, 0),
+    pythonMeasured.ptc.sdkTokens, 'Python per-tool attribution and shared text partition the SDK total')
+    assert.ok(expectedPythonNames.every(name => pythonMeasured.ptc.tools[name] > 0),
+      'each Python SDK tool receives per-tool token attribution')
+    assert.deepEqual(pythonMeasured.ptcToolAttribution, {
+      mcpTokens: pythonMeasured.ptc.tools['mcp__fixture_docs__search'],
+      dshTokens: pythonMeasured.ptc.tools.lookup,
+      pluginTokens: pythonMeasured.ptc.tools['odd-name'],
+      unknownTokens: 0,
+    }, 'Python per-tool source attribution follows the conservative supplied source map')
+    assert.equal(pythonMeasured.totals.agentCapabilityTokens,
+      pythonMeasured.ptc.sdkTokens + pythonMeasured.nativeTools.runCodeTokens,
+    'PTC capability totals include the SDK once and keep run_code separate')
+  }
+
+  class FixtureAdapter extends LlmAdapter {
+    async *stream(options) {
+      capturedRequests.push({
+        provider: options.provider,
+        model: options.model,
+        messages: structuredClone(options.messages),
+        tools: structuredClone(options.tools ?? []),
+      })
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'ok' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+      yield { type: 'usage', usage: { inputTokens: 1234, outputTokens: 2 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+
+  function assertCapturedRequest(presetId, request, turn) {
+    assert.equal(request.provider, 'fixture', `${presetId} turn ${turn}: provider route is captured`)
+    assert.equal(request.model, 'fixture', `${presetId} turn ${turn}: selected model is captured`)
+    const names = request.tools.map(tool => tool.name)
+    if (presetId === 'ptc') {
+      assert.deepEqual(names, ['run_code'], `${presetId} turn ${turn}: the actual request exposes only run_code`)
+      const messageText = JSON.stringify(request.messages)
+      assert.ok(messageText.includes('fixture_enabled'), `${presetId} turn ${turn}: actual request messages declare the enabled PTC SDK binding`)
+      assert.ok(!messageText.includes('fixture_disabled'), `${presetId} turn ${turn}: actual request messages omit the disabled PTC SDK binding`)
+      assert.ok(messageText.includes('mcp__fixture_docs__search'), `${presetId} turn ${turn}: actual request messages declare the enabled stdio MCP SDK binding`)
+      assert.ok(!messageText.includes('mcp__fixture_docs__lookup'), `${presetId} turn ${turn}: actual request messages omit the disabled stdio MCP SDK binding`)
+    } else {
+      assert.ok(names.includes('fixture_enabled'), `${presetId} turn ${turn}: actual request declares the enabled tool`)
+      assert.ok(!names.includes('fixture_disabled'), `${presetId} turn ${turn}: actual request omits the disabled tool`)
+      assert.ok(names.includes('mcp__fixture_docs__search'), `${presetId} turn ${turn}: actual request declares the enabled stdio MCP schema`)
+      assert.ok(!names.includes('mcp__fixture_docs__lookup'), `${presetId} turn ${turn}: actual request omits the disabled stdio MCP schema`)
+    }
+  }
+
+  function capturedPtcSdkNames(request) {
+    const text = (request.messages ?? []).map(message => {
+      if (typeof message.content === 'string') return message.content;
+      if (!Array.isArray(message.content)) return '';
+      return message.content.map(block => typeof block === 'string'
+        ? block : typeof block?.text === 'string' ? block.text : '').join('\n');
+    }).join('\n');
+    const names = new Set();
+    for (const match of text.matchAll(/interface Tool(?:Args|Output)Map \{([\s\S]*?)\n\}/g)) {
+      for (const line of match[1].split('\n')) {
+        const field = /^  (?:\"((?:[^\"\\]|\\.)*)\"|([A-Za-z_$][\w$]*)):\s/.exec(line);
+        if (!field) continue;
+        names.add(field[1] === undefined ? field[2] : JSON.parse('\"' + field[1] + '\"'));
+      }
+    }
+    return [...names].sort();
+  }
+
+  const isAgentRequest = request => request.tools.some(tool => tool.name === 'run_code' || tool.name === 'fixture_enabled' || tool.name === 'mcp__fixture_docs__search')
+
+  verifyPythonSdkParser()
   const meta = readPluginMeta('@crocketc/dsh-capability-manager', new URL('../../package.json', import.meta.url).href)
   assert.equal(meta?.description?.zh, '按 Agent 预设管理工具与技能开关，查看新会话首个模型请求的上下文占用。')
   assert.match(meta.description.en, /first model request/)
@@ -212,11 +293,34 @@ try {
         assert.deepEqual(previewNames, firstTurnAgentRequests[0].tools.map(tool => tool.name).sort(),
           `${presetId}: live-session native budget declarations match the same Agent's first captured request`)
       }
+      if (presetId === 'ptc') {
+        const request = firstTurnAgentRequests[0]
+        const sdkNames = capturedPtcSdkNames(request)
+        const budgetSdkNames = nativePreview.tools.filter(tool => tool.name !== 'run_code' && tool.requestable)
+          .map(tool => tool.name).sort()
+        assert.deepEqual(budgetSdkNames, sdkNames,
+          'live-session PTC budget names match the same Agent request SDK declarations')
+        assert.deepEqual(request.tools.map(tool => tool.name), ['run_code'],
+          'the request header carries the fixed outer run_code schema separately')
+        assert.equal(nativePreview.tools.filter(tool => tool.name === 'run_code' && tool.requestable).length, 1,
+          'the PTC budget reports exactly one fixed run_code entry')
+        assert.equal(nativePreview.budget.categoryCounts.tool + nativePreview.budget.categoryCounts.mcp, sdkNames.length,
+          'PTC SDK declarations are counted once by source category')
+      }
       const { actual } = await post({ action: 'state', presetId, sessionId })
       assert.equal(actual?.inputTokens, 1234, `${presetId}: actual record retains reported input usage`)
       assert.equal(actual.provider, 'fixture')
       assert.equal(actual.model, 'fixture')
       assert.equal(actual.budget.categoryCounts.runCode, presetId === 'ptc' ? 1 : 0)
+      if (presetId === 'ptc') {
+        const sdkNames = capturedPtcSdkNames(firstTurnAgentRequests[0])
+        assert.equal(actual.budget.categoryCounts.tool + actual.budget.categoryCounts.mcp, sdkNames.length,
+          'the settled first-request record counts exactly the PTC SDK declarations')
+        assert.equal(actual.budget.count, sdkNames.length + actual.budget.categoryCounts.skill + 1,
+          'the settled PTC count adds skill rows and one separate run_code entry')
+        assert.equal(actual.budget.total, actual.budget.breakdown.reduce((total, row) => total + row.tokens, 0),
+          'provider-reported input usage is not included in estimated injection rows')
+      }
       const model = { provider: 'fixture', model: 'fixture' }
       const lease = await ctx.agentPresets.acquireScope(presetId)
       try {
@@ -362,11 +466,17 @@ try {
   assert.equal(capturedRequests.filter(isAgentRequest).length, expectedAgentRequests)
   console.log(`rc.5 real preset Agent request + execution composition passed for ${ids.length} presets (${expectedAgentRequests} Agent requests):`, ids.join(', '))
 } finally {
-  for (const handle of handles.reverse()) await handle.dispose()
-  disposeAdapter?.()
-  await ctx?.fiber.dispose()
-  await rm(workspace, { recursive: true, force: true })
-  await rm(home, { recursive: true, force: true })
+  try {
+    for (const handle of handles.reverse()) await handle.dispose()
+    disposeAdapter?.()
+    await ctx?.fiber.dispose()
+  } finally {
+    try {
+      if (workspace) await rm(workspace, { recursive: true, force: true })
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  }
 }
 
 

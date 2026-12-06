@@ -56,9 +56,85 @@ function topLevelFields(body, offset, groupByName) {
   return fields;
 }
 
-/** Extract actual per-tool property fragments from DSH's two rendered SDK maps. */
+function pythonSdkDeclarations(text, groupByName) {
+  const fence = /\x60{3}python\r?\n([\s\S]*?)\r?\n\x60{3}/i.exec(text);
+  if (!fence) return undefined;
+  const code = fence[1];
+  const codeOffset = fence.index + fence[0].indexOf(code);
+  const topLevel = [...code.matchAll(/^(class ([^\s(]+)\(([^)]*)\):|tools: Tools)\s*$/gm)];
+  const classBlocks = new Map();
+  for (let index = 0; index < topLevel.length; index += 1) {
+    const match = topLevel[index];
+    if (!match[2] || !match[3].split(',').some(base => base.trim() === 'TypedDict')) continue;
+    const end = topLevel[index + 1]?.index ?? code.length;
+    classBlocks.set(match[2], {
+      text: code.slice(match.index, end),
+      start: codeOffset + match.index,
+    });
+  }
+
+  const toolsClass = /^class Tools\(Protocol\):\s*$/m.exec(code);
+  const valueMatch = /^tools: Tools\s*$/gm.exec(code);
+  if (!toolsClass || !valueMatch || valueMatch.index <= toolsClass.index) return [];
+  const bodyStart = toolsClass.index + toolsClass[0].length;
+  const memberText = code.slice(bodyStart, valueMatch.index);
+  const memberPattern = /^ {4}(?:async def [^\s(]+\(|# tools\[("(?:\\.|[^"\\])*")\]\()/gm;
+  const starts = [...memberText.matchAll(memberPattern)];
+  const members = starts.map((match, index) => {
+    const methodName = /^ {4}async def ([^\s(]+)\(/.exec(match[0]);
+    const quotedName = /^ {4}# tools\[("(?:\\.|[^"\\])*")\]\(/.exec(match[0]);
+    let name = methodName?.[1];
+    if (!name && quotedName) {
+      try { name = JSON.parse(quotedName[1]); } catch { return undefined; }
+    }
+    if (typeof name !== 'string' || name.length === 0) return undefined;
+    const end = starts[index + 1]?.index ?? memberText.length;
+    const fragment = memberText.slice(match.index, end);
+    const identifiers = new Set(fragment.match(/[A-Za-z_]\w*/g) ?? []);
+    return {
+      name,
+      source: groupFor(name, groupByName),
+      text: fragment,
+      start: codeOffset + bodyStart + match.index,
+      typeNames: [...classBlocks.keys()].filter(typeName => identifiers.has(typeName)),
+    };
+  }).filter(Boolean);
+
+  const ownersByType = new Map([...classBlocks.keys()].map(name => [name, new Set()]));
+  for (const member of members) {
+    const pending = [...member.typeNames];
+    const visited = new Set();
+    while (pending.length > 0) {
+      const typeName = pending.pop();
+      if (visited.has(typeName)) continue;
+      visited.add(typeName);
+      ownersByType.get(typeName)?.add(member.name);
+      const block = classBlocks.get(typeName);
+      if (!block) continue;
+      const identifiers = new Set(block.text.match(/[A-Za-z_]\w*/g) ?? []);
+      for (const nested of classBlocks.keys()) {
+        if (!visited.has(nested) && identifiers.has(nested)) pending.push(nested);
+      }
+    }
+  }
+
+  const declarations = members.map(({ name, source, text: fragment, start }) => ({ name, source, text: fragment, start }));
+  for (const [typeName, block] of classBlocks) {
+    const owners = ownersByType.get(typeName);
+    if (owners?.size === 1) {
+      const name = owners.values().next().value;
+      declarations.push({ name, source: groupFor(name, groupByName), text: block.text, start: block.start });
+    }
+  }
+  declarations.sort((a, b) => a.start - b.start);
+  return declarations.map(({ name, source, text: fragment }) => ({ name, source, text: fragment }));
+}
+
+/** Extract actual per-tool property fragments from DSH's rendered SDK text. */
 export function sdkDeclarations(text, groupByName = new Map()) {
   if (typeof text !== 'string') throw new TypeError('SDK text must be a string');
+  const pythonDeclarations = pythonSdkDeclarations(text, groupByName);
+  if (pythonDeclarations !== undefined) return pythonDeclarations;
   const markers = [
     ['interface ToolArgsMap {', '\n\ninterface ToolOutputMap {'],
     ['interface ToolOutputMap {', '\n\ntype ToolName ='],

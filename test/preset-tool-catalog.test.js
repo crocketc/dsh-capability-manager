@@ -438,6 +438,54 @@ test('PTC budgets count unique SDK tools separately from the fixed run_code requ
   assert.equal(disabled.budget.breakdown.some(row => row.key.startsWith('ptc-') && row.key !== 'ptc-shared' && row.tokens > 0), false)
 })
 
+test('PTC SDK includes tool_list only for an active ordinary on-demand group', async t => {
+  const { post } = await runtime(t, {
+    packages: [toolManagerPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfig: { presets: { ptc: { disabled: [], groups: [{ name: 'helpers', patterns: ['helper_*'] }] } } },
+    presetTools: { ptc: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'tool_find', description: 'Find a tool group', parameters: {} },
+      { name: 'helper_read', description: 'Read helper data', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'ptc' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.equal(byName.get('tool_list').requestState, 'included')
+  assert.deepEqual([byName.get('tool_list').group, byName.get('tool_list').provider, byName.get('tool_list').sourceEvidence],
+    ['plugin', 'dsh-tool-manager', 'package-declaration'])
+  assert.equal(byName.get('tool_find').requestState, 'excluded')
+  assert.equal(byName.get('helper_read').requestState, 'excluded')
+  assert.deepEqual(state.budget.categoryCounts, { tool: 2, mcp: 1, skill: 0, runCode: 1 })
+  assert.ok(state.budget.breakdown.find(row => row.key === 'ptc-plugin-tools')?.tokens > 0,
+    'tool_list keeps tool-manager plugin attribution in the SDK token breakdown')
+})
+
+test('PTC SDK includes tool_find for MCP on-demand mode as a tool-manager plugin capability', async t => {
+  const { post } = await runtime(t, {
+    packages: [toolManagerPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfig: { presets: { ptc: { mode: 'mcp', disabled: [], groups: [{ name: 'helpers', patterns: ['helper_*'] }] } } },
+    presetTools: { ptc: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'tool_find', description: 'Find a tool group', parameters: {} },
+      { name: 'helper_read', description: 'Read helper data', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'ptc' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.equal(byName.get('tool_find').requestState, 'included')
+  assert.deepEqual([byName.get('tool_find').group, byName.get('tool_find').provider, byName.get('tool_find').sourceEvidence],
+    ['plugin', 'dsh-tool-manager', 'package-declaration'])
+  assert.equal(byName.get('tool_list').requestState, 'excluded')
+  assert.equal(byName.get('helper_read').requestState, 'excluded')
+  assert.deepEqual(state.budget.categoryCounts, { tool: 2, mcp: 1, skill: 0, runCode: 1 })
+  assert.ok(state.budget.breakdown.find(row => row.key === 'ptc-plugin-tools')?.tokens > 0,
+    'tool_find keeps tool-manager plugin attribution in the SDK token breakdown')
+})
+
 test('the MCP catalog revision and rows refresh after DSH registry changes', async t => {
   const { post, addMcpSchema, removeMcpSchema } = await runtime(t)
   const beforeRevision = await (await post({ action: 'catalog-revision' })).json()
