@@ -104,7 +104,7 @@ function staticToolName(tokens, open) {
     if (token.value === '{') depth++
     else if (token.value === '}') depth--
     if (depth !== 1) continue
-    const key = token.kind === 'string' ? token.value : token.value
+    const key = token.value
     if (key === '...' || token.value === '[') return undefined
     if ((key === 'name' || key === 'parameters') && tokens[index + 1]?.value === ':') {
       if (key === 'parameters') hasParameters = true
