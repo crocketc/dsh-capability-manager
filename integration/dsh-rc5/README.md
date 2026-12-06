@@ -1,6 +1,6 @@
 # DSH 0.2.2-rc.5 request/execute fixture
 
-This opt-in fixture loads the published DSH `0.2.2-rc.5` tools, system prompt, PTC executor, and MCP client packages. It launches a local MCP stdio server with two individual schemas, then exercises the production `resolve()` result, prompt assembly, native `ToolExecutionPipeline`, PTC SDK/bindings, MCP ON/OFF execution, DSH `tools/change` notifications, and MCP list-change registration/removal. Gated and deferred MCP definitions are also checked against the always-mounted contract. It does not run as part of the root `npm test` suite.
+This opt-in fixture loads the published DSH `0.2.2-rc.5` tools, system prompt, PTC executor, and MCP client packages. It launches a local MCP stdio server with two individual schemas, then exercises the production `resolve()` result, prompt assembly, native `ToolExecutionPipeline`, PTC SDK/bindings, MCP ON/OFF execution, DSH `tools/change` notifications, and MCP list-change registration/removal. It checks that host-admitted gated and deferred MCP definitions survive stale saved switches. It does not run as part of the root `npm test` suite.
 
 Run from the repository root:
 

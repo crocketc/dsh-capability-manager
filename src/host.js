@@ -60,21 +60,16 @@ export function groupForDefinition(definition) {
   return 'unknown'
 }
 
-export function mcpToolIsMountable(api, scope, definition, registryView) {
-  if (groupForDefinition(definition) !== 'mcp') return true
-  if (definition.deferLoading === true) return false
-  const registrations = registryView?.registrations ?? api?.view?.(scope)?.registrations
-  if (!(registrations instanceof Map)) return false
-  const registration = registrations.get(definition.name)
-  return !!registration && registration.definition === definition && registration.when === undefined
+function isWindowsTool(name) {
+  return name === 'windows_desktop' || mcpServerOf(name) === 'windows'
 }
 
-function unavailableMcpTools(registryView) {
-  if (!(registryView?.registrations instanceof Map)) return []
-  return [...registryView.registrations.values()]
-    .filter(registration => groupForDefinition(registration.definition) === 'mcp'
-      && !mcpToolIsMountable(undefined, undefined, registration.definition, registryView))
-    .map(registration => registration.definition.name)
+export function hasWindowsGate(api, definitions) {
+  return definitions.some(tool => tool.name === 'windows_desktop') || !!api.get?.('windows_desktop')
+}
+
+export function canManageTool(definition, registration, windowsGate) {
+  return !definition.deferLoading && !registration?.when && !(windowsGate && isWindowsTool(definition.name))
 }
 
 export function isWorkspaceSkill(skill) {
@@ -123,8 +118,11 @@ export function applyScopedToolVisibility(api, policyForScope) {
       const set = await originalResolve.apply(this, args)
       const agent = args[0]?.agent
       const policy = policyForScope(agent)
-      const unavailable = unavailableMcpTools(api.view?.(agent))
-      const disabled = [...(policy?.disabledTools ?? []), ...(policy?.unavailableTools ?? []), ...unavailable]
+      const registry = api.view?.(agent)?.registrations
+      const definitions = [...(set?.view(agent)?.values() ?? [])]
+      const windowsGate = hasWindowsGate(api, definitions)
+      const disabled = definitions.filter(tool => policy?.disabledTools.includes(tool.name)
+        && canManageTool(tool, registry?.get(tool.name), windowsGate)).map(tool => tool.name)
       return disabled?.length ? filteredStepToolSet(set, new Set(disabled)) : set
     }
     patched[stepFilterMark] = true
@@ -141,8 +139,9 @@ export function applyScopedToolVisibility(api, policyForScope) {
   function view(scope) {
     const result = original.call(this, scope)
     const policy = policyForScope(scope)
-    const unavailable = unavailableMcpTools(result)
-    const denied = [...(policy?.disabledTools ?? []), ...(policy?.unavailableTools ?? []), ...unavailable]
+    const windowsGate = hasWindowsGate({}, [...result.visible.values()])
+    const denied = [...result.visible.values()].filter(tool => policy?.disabledTools.includes(tool.name)
+      && canManageTool(tool, result.registrations.get(tool.name), windowsGate)).map(tool => tool.name)
     if (!denied?.length) return result
     for (const name of denied) {
       result.visible.delete(name)
@@ -212,11 +211,19 @@ function initialSkillCatalog(lines) {
   ].join('\n')
 }
 
-export async function inspectPreset(ctx, scope, cwd, model) {
+export async function inspectPreset(ctx, scope, cwd, model, windowsSettings) {
   const api = ctx.tools
   const legacy = typeof api.definitions === 'function'
   const defaults = readDefinitions(api, scope)
-  const requestableNames = new Set(defaults.filter(tool => mcpToolIsMountable(api, scope, tool)).map(tool => tool.name))
+  const registrations = api.view?.(scope)?.registrations
+  const windowsGate = hasWindowsGate(api, defaults)
+  const editableNames = new Set(defaults.filter(tool => canManageTool(tool, registrations?.get(tool.name), windowsGate)).map(tool => tool.name))
+  const requestableNames = new Set(defaults.filter(tool => {
+    if (registrations?.get(tool.name)?.when) return false
+    if (!windowsGate || !isWindowsTool(tool.name)) return true
+    // dsh-windows-mcp 0.2.18 applies this restriction as each Agent is created.
+    return windowsSettings?.defaultGrant === true && (tool.name === 'windows_desktop') === (windowsSettings.lazyTools !== false)
+  }).map(tool => tool.name))
   const root = legacy ? api.selectExecutor(scope) : api.selectRoot(scope)
   const ptcSection = root.sections?.find(section => section.name === 'tools:sdk')
   const ptc = !!ptcSection || typeof root.renderSdk === 'function'
@@ -224,15 +231,15 @@ export async function inspectPreset(ctx, scope, cwd, model) {
     .find(tool => tool.name === 'run_code') : undefined
   const supportsSkills = defaults.some(tool => tool.name === 'skill')
   const skills = supportsSkills ? await ctx.skills.list({ scope, cwd }) : []
-  return { legacy, defaults, requestableNames, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
+  return { legacy, defaults, requestableNames, editableNames, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
 }
 
 export async function preview(ctx, facts, policy, globalDefinitions, declarations) {
-  const { legacy, defaults, requestableNames = new Set(defaults.map(tool => tool.name)), ptcSection, ptc, runCode, skills, supportsSkills, scope, model } = facts
+  const { legacy, defaults, requestableNames = new Set(defaults.map(tool => tool.name)), editableNames = requestableNames, ptcSection, ptc, runCode, skills, supportsSkills, scope, model } = facts
   const defaultByName = new Map(defaults.map(tool => [tool.name, tool]))
   const fixed = name => reservedTools.has(name)
-  const selected = new Map(defaults.filter(tool => requestableNames.has(tool.name) && (fixed(tool.name) || toolEnabled(policy, tool.name, true))).map(tool => [tool.name, tool]))
-  const exposed = [...selected.values()].filter(tool => !tool.deferLoading)
+  const selected = new Map(defaults.filter(tool => requestableNames.has(tool.name) && (fixed(tool.name) || !editableNames.has(tool.name) || toolEnabled(policy, tool.name, true))).map(tool => [tool.name, tool]))
+  const exposed = [...selected.values()]
   const map = new Map(exposed.map(tool => [tool.name, tool]))
   const legacySet = { view: key => key === scope ? map : new Map() }
   const transport = defaultByName.get('run_code')
@@ -247,11 +254,11 @@ export async function preview(ctx, facts, policy, globalDefinitions, declaration
     const group = groupForDefinition(tool)
     groups.set(tool.name, group)
     const inPreset = defaultByName.has(tool.name)
-    const available = inPreset && requestableNames.has(tool.name)
+    const available = inPreset && editableNames.has(tool.name)
     tools.set(tool.name, {
       name: tool.name, description: tool.description, group, source: labelForTool(tool.name, group, tool),
-      available, defaultEnabled: available, enabled: available && selected.has(tool.name), fixed: available && fixed(tool.name),
-      reason: available ? undefined : inPreset && group === 'mcp'
+      available, defaultEnabled: inPreset && requestableNames.has(tool.name), enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
+      reason: available ? undefined : inPreset
         ? '受 DSH 门控或延迟暴露影响，无法保证开关与请求声明一致'
         : '当前预设无法单独挂载此工具',
       tokens: estimateTextTokens(JSON.stringify(projected(tool))) + 4,

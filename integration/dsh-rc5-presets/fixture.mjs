@@ -6,7 +6,8 @@ import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { boot, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
-import { applyScopedToolVisibility } from '../../src/host.js'
+import { applyScopedToolVisibility, inspectPreset, preview } from '../../src/host.js'
+import { sdkDeclarations } from '../../src/accounting.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const home = await mkdtemp(resolve(here, '.tmp-dsh-rc5-presets-'))
@@ -19,11 +20,11 @@ const mcpCallsFile = resolve(home, 'mcp-calls.txt')
 await writeFile(mcpControlFile, '{}\n', 'utf8')
 await writeFile(mcpCallsFile, '', 'utf8')
 const mcpServerPath = resolve(here, '../dsh-rc5/mcp-stdio-fixture.mjs')
-const mcpPlugin = () => ({
-  id: 'fixture-mcp',
+const mcpPlugin = (serverName = 'fixture_docs') => ({
+  id: `fixture-mcp-${serverName}`,
   name: '@deepseek-ai/dsh-mcp-client',
   config: {
-    serverName: 'fixture_docs',
+    serverName,
     transport: 'stdio',
     command: process.execPath,
     args: [mcpServerPath],
@@ -37,6 +38,19 @@ const mcpPlugin = () => ({
     reconnect: { enabled: false, initialDelayMs: 50, maxDelayMs: 100, maxAttempts: 1 },
   },
 })
+const windowsMode = process.env.DCM_WINDOWS_MCP_MODE
+const windowsEntry = process.env.DCM_WINDOWS_MCP_ENTRY
+const windowsSettings = { autoCheckUpdates: false, defaultGrant: windowsMode !== 'off', lazyTools: windowsMode !== 'direct' }
+const windowsNames = windowsMode === 'direct' ? ['mcp__windows__lookup', 'mcp__windows__search']
+  : windowsMode === 'lazy' ? ['windows_desktop'] : []
+const windowsTools = ['mcp__windows__lookup', 'mcp__windows__search', 'windows_desktop']
+const windowsOverlay = windowsEntry ? [{ insert: [mcpPlugin('windows'), {
+  id: 'fixture-windows-mcp', name: pathToFileURL(resolve(windowsEntry)).href,
+}] }] : []
+if (windowsEntry) {
+  assert.ok(['off', 'lazy', 'direct'].includes(windowsMode))
+  await writeFile(resolve(home, 'dsh-windows-mcp.settings.json'), JSON.stringify({ plugin: windowsSettings }))
+}
 globalThis.__dshPresetFixtureCalls = []
 await writeFile(resolve(home, 'fixture-tools.mjs'), `
 const output = {
@@ -72,6 +86,12 @@ for (const { name, patches } of presetLayers) {
   declaration.config.plugins.push({ id: 'fixture-tools', name: './fixture-tools.mjs' }, mcpPlugin())
 }
 const presets = presetLayers.flatMap(({ patches }) => patches)
+const standard = presets.flatMap(patch => patch.insert ?? []).find(row => row.config?.id === 'standard')
+presets.push({ id: standard.id, config: {
+  ...standard.config,
+  plugins: standard.config.plugins.map(plugin => plugin.id === 'tool-fs'
+    ? { ...plugin, config: { ...plugin.config, applyPatch: true } } : plugin),
+} })
 presets.push({ insert: [{
   id: 'preset-fixture-custom',
   name: '@deepseek-ai/dsh-agent-preset',
@@ -131,7 +151,7 @@ function assertCapturedRequest(presetId, request, turn) {
 const isAgentRequest = request => request.tools.some(tool => tool.name === 'run_code' || tool.name === 'fixture_enabled' || tool.name === 'mcp__fixture_docs__search')
 
 try {
-  ctx = await boot('fixture', config, [...basePatch, ...webPatch, ...transportOnly, ...presets], undefined, pathToFileURL(here + '/').href)
+  ctx = await boot('fixture', config, [...basePatch, ...webPatch, ...transportOnly, ...presets, ...windowsOverlay], undefined, pathToFileURL(here + '/').href)
   disposeAdapter = ctx.llm.registerAdapter(['fixture'], new FixtureAdapter())
   assert.ok(ctx.agentPresets, 'the rc.5 preset registry plugin is mounted')
   const presetRows = await ctx.agentPresets.list()
@@ -162,6 +182,31 @@ try {
       assert.equal(firstTurnAgentRequests.length, 1, `${presetId}: first followup produces exactly one tool-bearing Agent request`)
       assert.equal(capturedRequests.filter(isAgentRequest).length, expectedAgentRequests, `${presetId}: captured first requests reach ${expectedAgentRequests} across the preset Agents exercised so far`)
       assertCapturedRequest(presetId, firstTurnAgentRequests[0], 1)
+      const model = { provider: 'fixture', model: 'fixture' }
+      const lease = await ctx.agentPresets.acquireScope(presetId)
+      try {
+        const facts = await inspectPreset(ctx, lease.key, workspace, model, windowsSettings)
+        const estimate = await preview(ctx, facts, {
+          disabledTools: policies.get(agent).disabledTools, disabledSkills: [], importedSkills: [],
+        }, [], sdkDeclarations)
+        const request = firstTurnAgentRequests[0]
+        if (presetId === 'standard') {
+          const schema = request.tools.find(tool => tool.name === 'apply_patch')
+          assert.ok(schema, 'the built-in preset override adds apply_patch to the captured request')
+          assert.ok(estimate.tools.some(tool => tool.name === schema.name && tool.defaultEnabled))
+          assert.ok(estimate.measured.toolRows.some(tool => tool.name === schema.name && tool.tokens > 0))
+        }
+        if (windowsEntry) {
+          const declared = presetId === 'ptc'
+            ? windowsTools.filter(name => JSON.stringify(request.messages).includes(name))
+            : request.tools.map(tool => tool.name).filter(name => windowsTools.includes(name))
+          assert.deepEqual(declared.sort(), windowsNames, `${presetId}: actual Windows declarations in ${windowsMode} mode`)
+          assert.deepEqual(estimate.measured.toolRows.map(tool => tool.name).filter(name => windowsTools.includes(name)).sort(), windowsNames)
+          assert.ok(estimate.tools.filter(tool => windowsTools.includes(tool.name)).every(tool => !tool.available))
+        }
+      } finally {
+        await lease[Symbol.asyncDispose]()
+      }
       const secondTurnStart = capturedRequests.length
       agent.followup({ content: [{ type: 'text', text: `Check ${presetId} request composition again.` }], source: { kind: 'user' } })
       await agent.whenIdle()

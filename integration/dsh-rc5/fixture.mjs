@@ -9,7 +9,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
 import * as McpClient from '@deepseek-ai/dsh-mcp-client'
-import { applyScopedToolVisibility, mcpToolIsMountable } from '../../src/host.js'
+import { applyScopedToolVisibility, canManageTool } from '../../src/host.js'
 
 const presets = [
   ['standard', ['bash', 'read_file']],
@@ -66,20 +66,20 @@ const run = async (preset, names) => {
   const deferredMcp = { ...definition('mcp__fixture_late__search', 'Deferred MCP schema'), deferLoading: true }
   root.tools.register(gatedMcp, { when: () => true })
   root.tools.register(deferredMcp)
-  const unsafeMcpNames = [gatedMcp, deferredMcp]
-    .filter(definition => !mcpToolIsMountable(root.tools, agent, definition))
+  const hostManagedNames = [gatedMcp, deferredMcp]
+    .filter(definition => !canManageTool(definition, root.tools.view(agent).registrations.get(definition.name), false))
     .map(definition => definition.name)
-  assert.deepEqual(unsafeMcpNames.sort(), [gatedMcp.name, deferredMcp.name].sort(), `${preset}: gated/deferred MCP tools fail the always-mounted check`)
+  assert.deepEqual(hostManagedNames.sort(), [gatedMcp.name, deferredMcp.name].sort(), `${preset}: gated/deferred MCP tools fail the always-mounted check`)
   const runtime = {
     language: 'typescript', isolation: 'fixture', programFormat: 'function-body',
     resolve: request => ({ ...request, cwd: 'C:/fixture', timeoutMs: null }),
     async run(spec) {
       const functions = spec.bindings[0].functions
       const requested = [...spec.program.matchAll(/tools\.([A-Za-z0-9_]+)\s*\(/g)].map(match => match[1])
-      for (const name of [names[0], mcpNames[0]]) {
+      for (const name of [names[0], mcpNames[0], ...hostManagedNames]) {
         assert.equal(Object.hasOwn(functions, name), true, `${preset}: ON schema ${name} is bound into PTC`)
       }
-      for (const name of [names[1], mcpNames[1], ...unsafeMcpNames]) {
+      for (const name of [names[1], mcpNames[1]]) {
         assert.equal(Object.hasOwn(functions, name), false, `${preset}: OFF or unsafe schema ${name} is absent from PTC bindings`)
       }
       for (const name of requested) {
@@ -100,7 +100,7 @@ const run = async (preset, names) => {
     execute: async () => ({ results: [], additionalContexts: [], concluded: false }),
   }
   root.tools.setExecutor(ptc ?? genericExecutor)
-  const policies = new Map([[agent, { disabledTools: [names[1], mcpNames[1]] }]])
+  const policies = new Map([[agent, { disabledTools: [names[1], mcpNames[1], ...hostManagedNames] }]])
   const restore = applyScopedToolVisibility(root.tools, scope => policies.get(scope))
   const toolSet = await root.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })
   assert.deepEqual(Object.keys(toolSet).sort(), ['dispose', 'view'], `${preset}: rc.5 ResolvedToolSet surface`)
@@ -113,7 +113,7 @@ const run = async (preset, names) => {
     assert.ok(!sdk.includes(names[1]), `${preset}: SDK omits OFF tool`)
     assert.ok(sdk.includes(mcpNames[0]), `${preset}: SDK declares ON MCP schema`)
     assert.ok(!sdk.includes(mcpNames[1]), `${preset}: SDK omits OFF MCP schema`)
-    for (const unsafeName of unsafeMcpNames) assert.ok(!sdk.includes(unsafeName), `${preset}: SDK omits unsafe MCP schema ${unsafeName}`)
+    for (const unsafeName of hostManagedNames) assert.ok(sdk.includes(unsafeName), `${preset}: SDK preserves the host-admitted MCP schema ${unsafeName}`)
     const result = await ptc.execute({
       calls: [{ id: `call-${preset}`, name: 'run_code', arguments: JSON.stringify({
         code: 'await tools.' + names[0] + '({}); await tools.' + mcpNames[0] + '({})',
@@ -124,7 +124,7 @@ const run = async (preset, names) => {
       toolSet,
     })
     assert.equal(result.results[0].result.isError, false, `${preset}: PTC program runs enabled tool`)
-    for (const name of [mcpNames[1], ...unsafeMcpNames]) {
+    for (const name of [mcpNames[1]]) {
       await ptc.execute({
         calls: [{ id: `denied-${preset}-${name}`, name: 'run_code', arguments: JSON.stringify({
           code: `await tools.${name}({})`, description: 'A disabled MCP schema must not be bound',
@@ -139,12 +139,12 @@ const run = async (preset, names) => {
     assert.match(mcpCalls, /search\n/, `${preset}: enabled PTC MCP call reaches the stdio server`)
     assert.doesNotMatch(mcpCalls, /lookup|snapshot|mcp__fixture_late__search/, `${preset}: disabled or unsafe PTC MCP calls never reach the server`)
   } else {
-    assert.deepEqual(capturedRequest.tools.map(t => t.name).sort(), [names[0], mcpNames[0]].sort(), `${preset}: request declarations follow enabled switch per schema`)
+    assert.deepEqual(capturedRequest.tools.map(t => t.name).sort(), [names[0], mcpNames[0], ...hostManagedNames].sort(), `${preset}: request declarations follow enabled switch per schema`)
     assert.ok(root.tools.executable(names[0], agent, toolSet), `${preset}: ON tool resolves for execution`)
     assert.equal(root.tools.executable(names[1], agent, toolSet), undefined, `${preset}: OFF tool cannot resolve for execution`)
     assert.ok(root.tools.executable(mcpNames[0], agent, toolSet), `${preset}: ON MCP schema resolves for execution`)
     assert.equal(root.tools.executable(mcpNames[1], agent, toolSet), undefined, `${preset}: OFF MCP schema cannot resolve for execution`)
-    for (const unsafeName of unsafeMcpNames) assert.equal(root.tools.executable(unsafeName, agent, toolSet), undefined, `${preset}: unsafe MCP schema ${unsafeName} cannot resolve for execution`)
+    for (const unsafeName of hostManagedNames) assert.ok(root.tools.executable(unsafeName, agent, toolSet), `${preset}: host-admitted MCP schema ${unsafeName} resolves for execution`)
     const pipeline = new ToolExecutionPipeline(root)
     const call = async name => {
       const prepared = await pipeline.prepare({ callId: `id-${name}`, name, arguments: {}, agent, toolSet, signal: new AbortController().signal })
@@ -163,11 +163,11 @@ const run = async (preset, names) => {
     const disabledMcpResult = await call(mcpNames[1])
     assert.equal(disabledMcpResult.isError, true, `${preset}: OFF MCP schema execution is denied`)
     assert.deepEqual(invoked, [names[0]], `${preset}: OFF MCP schema body was never invoked`)
-    for (const unsafeName of unsafeMcpNames) {
+    for (const unsafeName of hostManagedNames) {
       const unsafeResult = await call(unsafeName)
-      assert.equal(unsafeResult.isError, true, `${preset}: unsafe MCP schema ${unsafeName} execution is denied`)
+      assert.equal(unsafeResult.isError, false, `${preset}: the host-managed MCP schema ${unsafeName} executes`)
     }
-    assert.deepEqual(invoked, [names[0]], `${preset}: unsafe MCP bodies were never invoked`)
+    assert.deepEqual(invoked, [names[0], ...hostManagedNames], `${preset}: host-managed MCP bodies ran`)
   }
   assert.equal(root.tools.executable('candidate_outside_preset', agent, toolSet), undefined, `${preset}: unmounted candidate unavailable`)
 

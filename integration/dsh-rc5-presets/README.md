@@ -13,10 +13,12 @@ npm run --prefix integration/dsh-rc5-presets verify
 
 The package pins `@deepseek-ai/dsh-app-boot`, `dsh-base`, `dsh-web-app`, `dsh-agent-preset`, `dsh-agent-preset-registry`, and `dsh-llm` to `0.2.2-rc.5` (and Cordis to `4.1.0`). The fixture calls the shipped `boot()` API with a temporary `cordis.yml`; it does not emulate the registry or instantiate Agent scopes directly.
 
+To include Windows MCP session gates, point `DCM_WINDOWS_MCP_ENTRY` at the installed `dsh-windows-mcp` 0.2.18 `lib/index.js`. Run `verify` once each with `DCM_WINDOWS_MCP_MODE` set to `off`, `lazy`, and `direct`. The fixture loads the real plugin and uses its fresh-session defaults in the temporary profile. A deterministic stdio server provides the bridge schemas. The fixture compares the budget and first captured request in each preset.
+
 ## What is composed and tested
 
 - The fixture loads the actual `dsh-base/cordis.patch.yml`, `dsh-web-app/cordis.patch.yml`, and each shipped `dsh-web-app/presets/{standard,ptc,minimal,cordis}.patch.yml`.
-- It adds one deterministic `fixture-tools` plugin to each published preset's existing `config.plugins` list. It also inserts one `custom` preset declaration into the actual registry. The published plugin rows and their settings remain intact; the test tools are an additive fixture overlay.
+- It adds one deterministic `fixture-tools` plugin and a stdio MCP server to each published preset. It inserts a `custom` preset and applies a later config replacement for `standard` to enable `apply_patch`. The fixture checks the override in the captured request and budget.
 - The real registry lists and mounts `standard`, `ptc`, `minimal`, `cordis`, and `custom`. `ctx.agents.create()` constructs each Agent, and `ctx.agentPresets.composedPreset(agent.ctx)` confirms which registry composition that Agent joined.
 - A deterministic mock `LlmAdapter` is registered through the public `ctx.llm.registerAdapter()` API. Each Agent receives two `followup()` messages and is awaited with `whenIdle()`. The adapter captures detached copies of the actual request's provider, model, messages, and tool schemas, then returns a fixed text/stop response. The fixture asserts exactly one tool-bearing Agent request per followup for all five preset compositions (10 requests total). The DSH session-title plugin also makes a separate tool-less auxiliary model call; it is captured, but does not count as an Agent request.
 - For `standard`, `minimal`, `cordis`, and `custom`, each captured Agent request declares `fixture_enabled` and omits `fixture_disabled`. For `ptc`, each request exposes only `run_code`, and its actual request messages include the enabled PTC SDK binding while omitting the disabled binding.

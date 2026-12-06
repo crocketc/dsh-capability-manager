@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../src/index.js'
@@ -33,6 +33,8 @@ async function runtime(t) {
       { name: 'mcp__docs__lookup', description: 'Look up docs', parameters: {} },
       { name: 'mcp__gated__snapshot', description: 'Gated MCP tool', parameters: {} },
       { name: 'mcp__deferred__search', description: 'Deferred MCP tool', parameters: {}, deferLoading: true },
+      { name: 'windows_desktop', description: 'Reveal desktop tools', parameters: {} },
+      { name: 'mcp__windows__Snapshot', description: 'Inspect desktop', parameters: {} },
       { name: 'third_party', description: 'A callable tool', parameters: {} },
     ]],
     ['custom', [{ name: 'custom_plugin_tool', description: 'A custom tool', parameters: {}, plugin: 'custom-tools' }]],
@@ -110,8 +112,26 @@ async function runtime(t) {
     }
     handlers.get('tools/change')?.()
   }
-  return { post, addMcpSchema, removeMcpSchema, handlers }
+  return { post, addMcpSchema, removeMcpSchema, handlers, home }
 }
+
+test('Windows MCP first-request budget follows the fresh-session exposure setting without offering permanent switches', async t => {
+  const { post, home } = await runtime(t)
+  for (const [plugin, expected, count] of [
+    [{}, [], 3],
+    [{ defaultGrant: true }, ['windows_desktop'], 3],
+    [{ defaultGrant: true, lazyTools: false }, ['mcp__windows__Snapshot'], 4],
+  ]) {
+    await writeFile(join(home, 'dsh-windows-mcp.settings.json'), JSON.stringify({ plugin }))
+    const response = await post({ action: 'state', presetId: 'cordis' })
+    assert.equal(response.status, 200)
+    const state = await response.json()
+    const windowsTools = state.tools.filter(tool => ['windows_desktop', 'mcp__windows__Snapshot'].includes(tool.name))
+    assert.deepEqual(windowsTools.filter(tool => tool.defaultEnabled).map(tool => tool.name), expected)
+    assert.ok(windowsTools.every(tool => !tool.available))
+    assert.equal(state.budget.categoryCounts.mcp, count)
+  }
+})
 
 test('the catalog uses scoped Agent tools for builtin and registered custom presets', async t => {
   const { post } = await runtime(t)
@@ -161,7 +181,7 @@ test('a tool outside the preset range is unavailable and cannot be saved as enab
   assert.equal(after.tools.find(tool => tool.name === 'mcp__docs__search').enabled, false)
 })
 
-test('the MCP catalog exposes individual stable schemas and excludes gated or deferred tools from request counts', async t => {
+test('the MCP catalog counts deferred declarations and withholds switches for host-managed tools', async t => {
   const { post } = await runtime(t)
   const response = await post({ action: 'state', presetId: 'cordis' })
   assert.equal(response.status, 200)
@@ -175,8 +195,8 @@ test('the MCP catalog exposes individual stable schemas and excludes gated or de
   assert.equal(byName.get('mcp__gated__snapshot').available, false)
   assert.equal(byName.get('mcp__gated__snapshot').enabled, false)
   assert.equal(byName.get('mcp__deferred__search').available, false)
-  assert.equal(byName.get('mcp__deferred__search').enabled, false)
-  assert.equal(state.budget.categoryCounts.mcp, 2)
+  assert.equal(byName.get('mcp__deferred__search').enabled, true)
+  assert.equal(state.budget.categoryCounts.mcp, 3)
 })
 
 test('PTC budgets count unique SDK tools separately from the fixed run_code request entry', async t => {

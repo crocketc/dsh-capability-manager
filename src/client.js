@@ -10,7 +10,7 @@ const ENDPOINT = '/api/dsh-capability-manager'
 const MARKET_CAPABILITIES_PATH = '/dsh-market/api/v1/capabilities'
 const MARKET_UPDATES_PATH = '/dsh-market/api/v1/updates'
 const MARKET_OPERATIONS_PATH = '/dsh-market/api/v1/operations'
-const PLUGIN_VERSION = '0.3.0'
+const PLUGIN_VERSION = '0.4.1'
 const WORKSPACE_VIEW_PERSIST_KEY = 'dsh.workspace.view.v5'
 const ARCHIVED_FILTERS = new Set(['default', 'show', 'only'])
 const categories = [
@@ -529,24 +529,23 @@ function apply(ctx) {
           metric('月度输入费用变化', fees, '较已保存 · 每月 1,500 次请求'))),
       h('article', { className: 'dcm-card dcm-injection' },
         h('div', { className: 'dcm-card-title' },
-          title(displayedActual ? '首请求注入明细 · 实际' : '首请求注入明细 · 估算', '按注入内容估算 token。技能按目录条目计量。预算排除用户消息、会话历史和工作区指令。'),
+          title(displayedActual ? '首请求注入明细 · 实际' : '首请求注入明细 · 估算', '分项 token 按插件统计范围内的注入内容估算，技能按目录条目计量。预算排除用户消息、会话历史和工作区指令。服务商报告输入量按服务商口径计量整次请求，范围更大，两个数值可能不同，不应相加。'),
           sessionOptions.length > 0 && h('select', {
             'aria-label': '核对首请求的会话', value: sessionId || '',
             onChange: event => dispatchRecordSelection({ type: 'select', sessionId: event.target.value }),
           }, h('option', { value: '' }, '选择会话核对'), ...sessionOptions.map(row => h('option', { key: row.id, value: row.id }, row.label))),
           data.actual && h('button', { className: 'dcm-button', onClick: () => dispatchRecordSelection({ type: 'toggle-view' }) }, displayedActual ? '查看预算' : '查看实际')),
+        data.actual && h('small', { className: 'dcm-caption' }, [
+          data.actual.workspaceName ?? data.workspaces.find(row => row.id === data.actual.workspaceId)?.name ?? data.actual.workspaceId,
+          [data.actual.provider, data.actual.model].filter(Boolean).join(' / '),
+          data.actual.inputTokens == null ? '' : `服务商报告输入 ${n(data.actual.inputTokens)} tok`,
+        ].filter(Boolean).join(' · ')),
         h('div', { className: 'dcm-bar', 'aria-hidden': true }, ...breakdown.filter(row => row.tokens).map(row => h('i', {
           key: row.key, title: `${row.label} ${n(row.tokens)} tok`, style: { background: row.color, flexGrow: row.tokens },
         }))),
         h('div', { className: 'dcm-breakdown' },
           detailColumn(detailRows.slice(0, splitAt)),
-          detailColumn(detailRows.slice(splitAt))),
-        displayedActual && h('small', { className: 'dcm-caption' }, [
-          data.actual.presetId && (data.presets.find(row => row.id === data.actual.presetId)?.name ?? data.actual.presetId),
-          data.workspaces.find(row => row.id === data.actual.workspaceId)?.name,
-          [data.actual.provider, data.actual.model].filter(Boolean).join(' / '),
-          data.actual.inputTokens == null ? '' : `服务商报告输入 ${n(data.actual.inputTokens)} tok`,
-        ].filter(Boolean).join(' · '))))
+          detailColumn(detailRows.slice(splitAt)))))
 
     const toolGroups = ['builtin', 'plugin', 'mcp', ...(data.tools.some(row => row.group === 'unknown') ? ['unknown'] : [])]
     const toolPanel = h('section', { className: 'dcm-card dcm-list' }, h('div', { className: 'dcm-listhead' }, h('h2', null, '工具'),
@@ -598,7 +597,9 @@ function apply(ctx) {
           h('div', { className: 'dcm-row-title' }, h('strong', { title: row.name }, row.name), row.source ? h('small', { className: 'dcm-source', title: row.source }, row.source) : null),
           h('small', { title: row.description || '' }, row.description || '无说明')),
         h('span', { className: 'dcm-tokens' }, `≈${n(row.tokens)} tok`),
-        row.fixed ? h('span', { className: 'dcm-fixed' }, '始终启用') : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy, title: row.reason, onClick: () => toggle(kind, row) }, h('span')))
+        row.fixed ? h('span', { className: 'dcm-fixed' }, '始终启用')
+          : kind === 'tool' && row.available === false ? h('span', { className: 'dcm-fixed', title: row.reason }, row.defaultEnabled ? '默认声明' : '默认未声明')
+            : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy, title: row.reason, onClick: () => toggle(kind, row) }, h('span')))
     }
   }
 

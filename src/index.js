@@ -2,8 +2,9 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
+import manifest from '../package.json' with { type: 'json' }
 import { openPolicyStore } from './policy.js'
-import { applyScopedToolVisibility, applySkillVisibility, groupForDefinition, inspectPreset, isWorkspaceSkill, mcpToolIsMountable, preview, readDefinitions, textOf } from './host.js'
+import { applyScopedToolVisibility, applySkillVisibility, canManageTool, groupForDefinition, hasWindowsGate, inspectPreset, isWorkspaceSkill, preview, readDefinitions, textOf } from './host.js'
 import { quoteMonthly } from './pricing.js'
 import { formatBudget, readInitial, sdkDeclarations } from './accounting.js'
 import { importSkill, searchSkills } from './discovery.js'
@@ -77,9 +78,11 @@ export async function apply(ctx) {
     }
     const policy = store.get(presetId)
     const availableTools = readDefinitions(ctx.tools, agent)
-    const unavailableTools = availableTools.filter(tool => groupForDefinition(tool) === 'mcp' && !mcpToolIsMountable(ctx.tools, agent, tool)).map(tool => tool.name)
-    const names = ctx.tools.view?.(agent)?.restrictableNames ?? new Set(availableTools.map(tool => tool.name))
-    const deny = [...new Set([...policy.disabledTools, ...unavailableTools])].filter(tool => names.has(tool))
+    const view = ctx.tools.view?.(agent)
+    const windowsGate = hasWindowsGate(ctx.tools, availableTools)
+    const deny = availableTools.filter(tool => policy.disabledTools.includes(tool.name)
+      && (view?.restrictableNames?.has(tool.name) ?? true)
+      && canManageTool(tool, view?.registrations.get(tool.name), windowsGate)).map(tool => tool.name)
     if (deny.length) {
       const releaseMask = agent.ctx.tools.restrict({ deny })
       const dispose = () => {
@@ -91,7 +94,6 @@ export async function apply(ctx) {
     }
     policies.set(agent, {
       ...policy,
-      unavailableTools,
       supportsSkills: availableTools.some(tool => tool.name === 'skill') && !policy.disabledTools.includes('skill'),
     })
   }
@@ -144,7 +146,7 @@ export async function apply(ctx) {
     })
     if (!measured) return
     const record = {
-      presetId: measured.presetId, workspaceId: measured.workspaceId,
+      presetId: measured.presetId, workspaceId: measured.workspaceId, workspaceName: workspace?.title,
       model: measured.request.model, provider: measured.request.provider,
       inputTokens: measured.measured.totals.providerUsageInputTokens,
       budget: formatBudget(measured, measured.count),
@@ -192,7 +194,8 @@ export async function apply(ctx) {
     const preset = presets.find(row => row.id === presetId)
     if (body.presetId && !preset) throw makeError('所选 Agent 预设不存在')
     const policy = store.get(presetId)
-    const shell = { presets, presetId, workspaces, workspaceId, policy, toolRegistryRevision }
+    const actual = await getRecord(body.sessionId)
+    const shell = { presets, presetId, workspaces, workspaceId, policy, toolRegistryRevision, actual }
     const emptyBudget = { count: 0, categoryCounts: { tool: 0, mcp: 0, skill: 0, runCode: 0 }, capability: 0, total: 0, breakdown: [] }
     if (!preset?.available) {
       if (save) throw makeError(preset?.reason ?? '当前没有可用的 Agent 预设')
@@ -217,7 +220,13 @@ export async function apply(ctx) {
     ))
     return usingPreset(ctx, presetId, async scope => {
       const args = [...otherTools.values()]
-      const facts = await inspectPreset(ctx, scope, workspace?.path, model)
+      let windowsSettings
+      try {
+        windowsSettings = JSON.parse(await readFile(join(home, 'dsh-windows-mcp.settings.json'), 'utf8')).plugin
+      } catch (error) {
+        if (error.code !== 'ENOENT') ctx.logger.debug(`Windows MCP settings: ${String(error)}`)
+      }
+      const facts = await inspectPreset(ctx, scope, workspace?.path, model, windowsSettings)
       const baseline = await preview(ctx, facts, policy, args, sdkDeclarations)
       const draft = body.draft ? validatedPolicy(body.draft, policy, baseline.tools, baseline.skills) : policy
       if (save && !body.draft) throw makeError('缺少待保存的预设开关')
@@ -233,17 +242,16 @@ export async function apply(ctx) {
         pricing = { status: '无法读取默认模型' }
       }
 
-      const actual = await getRecord(body.sessionId)
       return { ...shell, policy: save ? store.get(presetId) : policy, tools: current.tools, skills: current.skills,
         supportsSkills: current.supportsSkills,
-        budget, savedBudget, pricing, actual }
+        budget, savedBudget, pricing }
     })
   }
 
   async function pluginVersion() {
     const packageName = '@crocketc/dsh-capability-manager'
     const bundle = (await ctx.pluginManager.listBundles()).find(row => row.name === packageName)
-    if (!bundle) return { version: '0.3.0', status: 'unmanaged' }
+    if (!bundle) return { version: manifest.version, status: 'unmanaged' }
     if (bundle.update === 'registry') {
       const listing = await ctx.pluginManager.listVersions(packageName)
       if (listing.status !== 'listed') return { version: bundle.version, status: 'unavailable', source: 'npm' }
