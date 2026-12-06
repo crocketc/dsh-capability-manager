@@ -1,36 +1,17 @@
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { activeModuleEntries } from './active-modules.js'
 
 const MANAGER_PACKAGE = 'dsh-tool-manager'
 const VERIFIED_MANAGER_VERSION = '1.6.0'
 const discoveryTools = new Set(['tool_list', 'tool_find'])
 
-async function recordsOf(ctx, scope) {
-  const records = []
-  try {
-    const compositions = await ctx.agentPresets?.inspectCompositions?.(scope) ?? []
-    for (const composition of compositions) {
-      for (const entry of composition.modules ?? []) records.push(entry)
-    }
-  } catch {}
-  try {
-    const plugins = await ctx.pluginManager?.listPlugins?.() ?? []
-    for (const plugin of plugins) {
-      if (plugin.enabled === true && plugin.fiberPhase === 'active' && typeof plugin.moduleName === 'string') {
-        records.push({ moduleName: plugin.moduleName, useHostBase: true })
-      }
-    }
-  } catch {}
-  return records
-}
-
 async function activeManager(ctx, scope) {
   const packageService = ctx.get?.('pluginPackages') ?? ctx.pluginPackages
   const matches = new Map()
   let unresolvedCandidate = false
-  for (const entry of await recordsOf(ctx, scope)) {
-    if (typeof entry.moduleName !== 'string' || entry.moduleName.startsWith('cordis:')) continue
+  for (const entry of await activeModuleEntries(ctx, scope)) {
     const baseUrl = entry.useHostBase === true
       ? (ctx.baseUrl ?? import.meta.url)
       : (entry.baseUrl ?? ctx.baseUrl ?? import.meta.url)
@@ -143,7 +124,7 @@ export async function resolveToolManagerPolicy(ctx, scope, presetId, definitions
   let identity
   try { identity = await activeManager(ctx, scope) } catch {}
 
-  if (identity === undefined) return { status: 'absent', hiddenNames: new Set(), conditionalNames: new Set() }
+  if (identity === undefined) return { status: 'absent', hiddenNames: new Set() }
   if (identity === null || identity.version !== VERIFIED_MANAGER_VERSION) {
     return {
       status: 'conditional', hiddenNames: new Set(), conditionalNames: new Set(names),
@@ -175,7 +156,7 @@ export async function resolveToolManagerPolicy(ctx, scope, presetId, definitions
   }
 
   if (names.includes('tool_list')) {
-    if (isMcp || activeOnDemand.length === 0) hiddenNames.add('tool_list')
+    if (isMcp || activeOnDemand.length === 0 || disabled.has('tool_list')) hiddenNames.add('tool_list')
     else hiddenNames.delete('tool_list')
   }
   if (names.includes('tool_find')) {
@@ -183,8 +164,5 @@ export async function resolveToolManagerPolicy(ctx, scope, presetId, definitions
     else hiddenNames.delete('tool_find')
   }
 
-  const conditionalNames = new Set()
-
-  return { status: conditionalNames.size ? 'conditional' : 'known', hiddenNames, conditionalNames, provider: identity.name }
+  return { status: 'known', hiddenNames, provider: identity.name }
 }
-

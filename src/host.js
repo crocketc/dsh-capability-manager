@@ -2,6 +2,7 @@ import { estimateTextTokens, measureInitialRequest } from './measurement.js'
 import { reservedTools, skillEnabled, toolEnabled } from './policy.js'
 import { countRequestCapabilities, excludedRuntimeSection } from './accounting.js'
 import { sourceForDefinition } from './tool-sources.js'
+import { mcpServerOf } from './tool-names.js'
 
 export function originOf(group) {
   return group === 'builtin' ? 'dsh' : group
@@ -10,12 +11,6 @@ export function originOf(group) {
 function projected(definition) {
   const { name, description, parameters, deferLoading } = definition
   return { name, description, parameters, ...(deferLoading === true ? { deferLoading } : {}) }
-}
-
-function mcpServerOf(name) {
-  if (typeof name !== 'string') return undefined
-  const match = /^mcp__(.+?)__(.+)$/.exec(name)
-  return match?.[1]
 }
 
 export function groupForDefinition(definition) {
@@ -252,7 +247,7 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
     const group = sourceInfo.group
     groups.set(tool.name, group)
     const inPreset = defaultByName.has(tool.name)
-    const available = inPreset && editableNames.has(tool.name)
+    const available = inPreset && editableNames.has(tool.name) && !managerHidden.has(tool.name)
     const conditional = effectiveConditionalNames.has(tool.name)
     const requestable = conditional ? undefined : selected.has(tool.name)
     tools.set(tool.name, {

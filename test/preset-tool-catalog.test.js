@@ -691,6 +691,27 @@ test('the tool-manager disabled list removes discovery tools from the native bud
   assert.equal(state.budget.count, 1)
 })
 
+test('an explicitly disabled tool_list stays out of an active ordinary on-demand request', async t => {
+  const { post } = await runtime(t, {
+    packages: [toolManagerPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfig: { presets: { minimal: {
+      disabled: ['tool_list'], groups: [{ name: 'helpers', patterns: ['helper_*'] }],
+    } } },
+    presetTools: { minimal: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'helper_read', description: 'Read helper data', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.equal(byName.get('tool_list').requestState, 'excluded')
+  assert.equal(byName.get('tool_list').requestable, false)
+  assert.equal(byName.get('tool_list').available, false)
+  assert.equal(state.budget.count, 1, 'only todo_write remains after tool_list is explicitly disabled')
+})
+
 test('a fully group-disabled on-demand set hides its member and does not keep tool_list active', async t => {
   const { post } = await runtime(t, {
     packages: [toolManagerPackage],

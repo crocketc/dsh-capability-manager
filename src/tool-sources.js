@@ -1,6 +1,8 @@
 import { readdir, readFile } from 'node:fs/promises'
 import { dirname, extname, isAbsolute, join, parse } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { activeModuleEntries } from './active-modules.js'
+import { mcpServerOf } from './tool-names.js'
 
 const codeExtensions = new Set(['.cjs', '.js', '.mjs', '.cts', '.ts', '.mts'])
 const excludedDirectories = new Set(['.git', '.github', 'coverage', 'docs', 'examples', 'fixtures', 'node_modules', 'test', 'tests', '__tests__'])
@@ -8,11 +10,6 @@ const maxFiles = 1200
 const maxFileBytes = 1024 * 1024
 const maxTotalBytes = 16 * 1024 * 1024
 const packageScans = new Map()
-
-function mcpServerOf(name) {
-  if (typeof name !== 'string') return undefined
-  return /^mcp__(.+?)__(.+)$/.exec(name)?.[1]
-}
 
 function decodeString(raw) {
   const quote = raw[0]
@@ -248,29 +245,6 @@ async function packageForModule(ctx, entry) {
   }
 }
 
-async function activeModuleEntries(ctx, scope) {
-  const entries = []
-  try {
-    for (const composition of ctx.agentPresets?.inspectCompositions?.(scope) ?? []) {
-      for (const module of composition.modules ?? []) entries.push(module)
-    }
-  } catch {}
-  try {
-    const plugins = await ctx.pluginManager?.listPlugins?.() ?? []
-    for (const plugin of plugins) {
-      if (plugin.enabled === true && plugin.fiberPhase === 'active' && typeof plugin.moduleName === 'string') {
-        entries.push({ moduleName: plugin.moduleName, useHostBase: true })
-      }
-    }
-  } catch {}
-  const unique = new Map()
-  for (const entry of entries) {
-    if (typeof entry.moduleName !== 'string' || entry.moduleName.startsWith('cordis:')) continue
-    unique.set(`${entry.moduleName}\u0000${entry.baseUrl ?? ''}`, entry)
-  }
-  return [...unique.values()]
-}
-
 export async function resolveToolSources(ctx, scope, definitions) {
   const result = new Map()
   for (const definition of definitions) {
@@ -327,4 +301,3 @@ export function sourceForDefinition(sources, definition) {
 export function invalidateToolSourceCache() {
   packageScans.clear()
 }
-
