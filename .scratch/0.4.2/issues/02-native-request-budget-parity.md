@@ -4,7 +4,7 @@
 
 **Blocked by:** 01: 准确识别并分类工具来源.
 
-**Status:** in-progress (implementation ready for review; Web/Desktop real-host capture pending)
+**Status:** in-progress (implementation merged; Web/Desktop real-host capture pending)
 
 - [x] 预算按目标 Agent 实际有效的请求工具集合计算，不把全局注册目录或预设可见全集当作已注入工具。
 - [x] 同宿主、profile、工作区、模型、预设和会话条件下，预算的工具名集合与实际首请求 `request/header` 完全相等，数量也相等。

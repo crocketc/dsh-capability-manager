@@ -6,7 +6,7 @@
 - 01: 准确识别并分类工具来源.
 - 02: 让原生模式预算匹配真实请求.
 
-**Status:** blocked
+**Status:** ready-for-agent (01/02 implementation merged; real-host capture pending separately)
 
 - [ ] PTC 工具数量按实际注入的 SDK 底层声明统计，并逐项与同条件请求的 SDK 内容核对。
 - [ ] 固定 `run_code` 入口单独计数；SDK 底层工具关闭后不再计入其声明或可执行绑定。
