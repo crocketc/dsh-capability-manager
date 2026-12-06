@@ -5,7 +5,6 @@ import { activeModuleEntries } from './active-modules.js'
 
 const MANAGER_PACKAGE = 'dsh-tool-manager'
 const VERIFIED_MANAGER_VERSION = '1.6.0'
-const discoveryTools = new Set(['tool_list', 'tool_find'])
 
 async function activeManager(ctx, scope) {
   const packageService = ctx.get?.('pluginPackages') ?? ctx.pluginPackages
