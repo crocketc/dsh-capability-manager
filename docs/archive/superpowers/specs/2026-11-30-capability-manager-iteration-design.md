@@ -2,7 +2,7 @@
 
 ## 意图
 
-根据 `docs/next-iteration-decisions.md` 和 `docs/prototype-agent-capability.html`，优化当前 Agent 能力管理插件的来源呈现、清单刷新、预算布局和费用币种显示。目标是让能力来源更清楚、刷新反映宿主当前注册状态，并让高类别数预算仍适配上方区域。
+根据 `docs/archive/0.2.0-0.3.0-decisions.md` 和 `docs/prototype-agent-capability.html`，优化当时 Agent 能力管理插件的来源呈现、清单刷新、预算布局和费用币种显示。目标是让能力来源更清楚、刷新反映宿主当前注册状态，并让高类别数预算仍适配上方区域。
 
 ## 目标与边界
 

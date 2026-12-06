@@ -26,6 +26,7 @@
 - 将长期规则变更集中提请用户确认，确认后更新本文及相关文档。
 - 在规则提案等待确认时，继续已授权且不受影响的工作。
 - 优先修订或合并条目，把功能细节放在按需查阅的文档中。
-- 已完成版本的功能与决策归档到 `docs/archive/`，并在当前决策文档中保留归档路径；`docs/next-iteration-decisions.md` 主要记录下一版本功能范围、决策和验收口径。
+- 开发文档按目标版本编号：迭代决策记录使用 `docs/<version>-decisions.md`；需要独立实施规格时使用 `docs/<version>-spec.md`。版本发布后，将对应文档归档为 `docs/archive/<version>-decisions.md` 和 `docs/archive/<version>-spec.md`；没有独立规格时只归档决策记录。
+- npm `latest` 是版本是否已发布的依据。当前迭代决策文档应链接此前已发布版本的归档；发布后完成归档，并新建下一目标版本的决策文档。`package.json` 和 README 中的版本号用于描述源码或包内容，不单独证明 npm 已发布。
 - 首版验收后与用户复核是否需要补充工程与验收约定。
 
