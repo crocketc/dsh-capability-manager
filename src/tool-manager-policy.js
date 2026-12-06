@@ -58,33 +58,67 @@ function strings(value) {
     : [])]
 }
 
+function asRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined
+}
+
+function normalizeGroupName(value) {
+  return value.trim().replace(/\s+/g, ' ')
+}
+
 function matchesPattern(name, pattern) {
   if (!pattern.includes('*')) return name === pattern
   const escaped = pattern.replace(/[|\\{}()[\]^$+?.]/g, '\\$&').replace(/\*/g, '.*')
   return new RegExp(`^${escaped}$`).test(name)
 }
 
-function resolvedGroups(raw, names, disabled) {
+// Mirror dsh-tool-manager@1.6.0's normalizeSettings / normalizePresetPolicy:
+// malformed shapes become empty normalized values, strings are trimmed and
+// deduplicated, and unsupported loading modes retain the ondemand default.
+function normalizePresetPolicy(value) {
+  const record = asRecord(value)
+  const disabled = strings(record?.disabled)
   const groups = []
   const seen = new Set()
-  const claimed = new Set()
-  for (const value of Array.isArray(raw) ? raw : []) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) continue
-    const rawName = typeof value.name === 'string' ? value.name : typeof value.id === 'string' ? value.id : ''
-    const name = rawName.trim().replace(/\s+/g, ' ')
+  for (const value of Array.isArray(record?.groups) ? record.groups : []) {
+    const group = asRecord(value)
+    const rawName = typeof group?.name === 'string' ? group.name : typeof group?.id === 'string' ? group.id : ''
+    const name = normalizeGroupName(rawName)
     const key = name.toLowerCase()
     if (!name || seen.has(key)) continue
     seen.add(key)
-    const patterns = strings(value.patterns)
+    const patterns = strings(group?.patterns)
+    const groupDisabled = strings(group?.disabled).filter(tool => patterns.some(pattern => matchesPattern(tool, pattern)))
+    const loading = group?.loading === 'always' || group?.loading === 'off' ? group.loading : 'ondemand'
+    groups.push({ name, loading, patterns, disabled: groupDisabled })
+  }
+  return { disabled, groups, mode: record?.mode === 'mcp' ? 'mcp' : undefined }
+}
+
+function normalizeSettings(value) {
+  const record = asRecord(value)
+  const inputPresets = asRecord(record?.presets)
+  const presets = {}
+  for (const [presetId, rawPolicy] of Object.entries(inputPresets ?? {})) {
+    if (!presetId.trim()) continue
+    presets[presetId] = normalizePresetPolicy(rawPolicy)
+  }
+  return { presets }
+}
+
+function resolvedGroups(policy, names) {
+  const groups = []
+  const claimed = new Set()
+  const disabled = new Set(policy.disabled)
+  for (const group of policy.groups) {
     const tools = names.filter(tool => tool !== 'tool_list' && tool !== 'run_code'
-      && !claimed.has(tool) && patterns.some(pattern => matchesPattern(tool, pattern)))
+      && !claimed.has(tool) && group.patterns.some(pattern => matchesPattern(tool, pattern)))
     // The manager claims every match, including disabled names, before it moves
     // to the next group, so later groups cannot revive a first-group member.
     for (const tool of tools) claimed.add(tool)
-    const groupDisabled = new Set(strings(value.disabled).filter(tool => patterns.some(pattern => matchesPattern(tool, pattern))))
-    const loading = value.loading === 'always' || value.loading === 'off' ? value.loading : 'ondemand'
+    const groupDisabled = new Set(group.disabled)
     const activeTools = tools.filter(tool => !disabled.has(tool) && !groupDisabled.has(tool))
-    groups.push({ name, loading, tools, disabled: groupDisabled, active: activeTools.length > 0 })
+    groups.push({ ...group, tools, active: activeTools.length > 0 })
   }
   return groups
 }
@@ -94,11 +128,10 @@ async function readSettings(home) {
   try {
     raw = await readFile(toolManagerConfigPath(home), 'utf8')
   } catch (error) {
-    if (error?.code === 'ENOENT') return { presets: {} }
+    if (error?.code === 'ENOENT') return normalizeSettings(undefined)
     throw error
   }
-  const value = JSON.parse(raw)
-  return value && typeof value === 'object' && !Array.isArray(value) ? value : { presets: {} }
+  return normalizeSettings(JSON.parse(raw))
 }
 
 /**
@@ -124,10 +157,9 @@ export async function resolveToolManagerPolicy(ctx, scope, presetId, definitions
       status: 'conditional', hiddenNames: new Set(), conditionalNames: new Set(names), provider: identity.name,
     }
   }
-  const rawPolicy = settings.presets?.[presetId]
-  const policy = rawPolicy && typeof rawPolicy === 'object' && !Array.isArray(rawPolicy) ? rawPolicy : {}
-  const disabled = new Set(strings(policy.disabled))
-  const groups = resolvedGroups(policy.groups, names, disabled)
+  const policy = settings.presets[presetId] ?? normalizePresetPolicy(undefined)
+  const disabled = new Set(policy.disabled)
+  const groups = resolvedGroups(policy, names)
   const activeOnDemand = groups.filter(group => group.active && group.loading === 'ondemand')
   const isMcp = policy.mode === 'mcp'
   const hiddenNames = new Set(disabled)

@@ -487,6 +487,43 @@ test('the minimal native budget excludes tool-manager discovery tools with no ac
   assert.deepEqual([byName.get('tool_list').requestState, byName.get('tool_find').requestState], ['excluded', 'excluded'])
 })
 
+test('the native budget applies tool-manager settings normalization to whitespace-padded values', async t => {
+  const { post } = await runtime(t, {
+    packages: [toolManagerPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfig: { presets: { minimal: {
+      disabled: ['  globally_disabled  '],
+      groups: [
+        null,
+        { name: '  helpers  ', patterns: [' helper_* '], loading: 'always', disabled: [' helper_read '] },
+        { name: 'helpers', patterns: [' other_* '], loading: 'off' },
+        { id: ' dynamic   helpers ', patterns: [' dynamic_* '], loading: 'unknown' },
+        { name: '   ', patterns: ['blank_*'] },
+        { name: 'invalid-arrays', patterns: 'dynamic_*', disabled: 'dynamic_read' },
+      ],
+    } } },
+    presetTools: { minimal: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'tool_find', description: 'Find a tool group', parameters: {} },
+      { name: 'helper_read', description: 'Read helper data', parameters: {} },
+      { name: 'helper_write', description: 'Write helper data', parameters: {} },
+      { name: 'other_read', description: 'Read another group', parameters: {} },
+      { name: 'dynamic_read', description: 'Read dynamic data', parameters: {} },
+      { name: 'globally_disabled', description: 'Disabled globally', parameters: {} },
+    ] },
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'minimal' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.deepEqual(Object.fromEntries(['tool_list', 'helper_read', 'helper_write', 'other_read', 'dynamic_read', 'globally_disabled']
+    .map(name => [name, byName.get(name).requestState])), {
+    tool_list: 'included', helper_read: 'excluded', helper_write: 'included', other_read: 'included',
+    dynamic_read: 'excluded', globally_disabled: 'excluded',
+  })
+  assert.equal(byName.get('tool_find').requestState, 'excluded')
+  assert.equal(state.budget.count, 4, 'normalized groups leave todo_write, tool_list, helper_write, and other_read declared')
+})
+
 test('discovery-like names do not activate tool-manager rules without package evidence', async t => {
   const { post } = await runtime(t, {
     presetTools: { minimal: [
