@@ -2,9 +2,10 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import manifest from '../package.json' with { type: 'json' }
-import { openPolicyStore } from './policy.js'
-import { applyScopedToolVisibility, applySkillVisibility, canManageTool, hasWindowsGate, inspectPreset, isWorkspaceSkill, preview, readDefinitions, textOf } from './host.js'
+import { openPolicyStore, skillEnabled } from './policy.js'
+import { applyScopedToolVisibility, applySkillCatalogVisibility, canManageTool, hasWindowsGate, inspectPreset, isWorkspaceSkill, preview, readDefinitions, textOf } from './host.js'
 import { quoteMonthly } from './pricing.js'
 import { formatBudget, readInitial, sdkDeclarations } from './accounting.js'
 import { importSkill, searchSkills } from './discovery.js'
@@ -13,7 +14,7 @@ import { invalidateToolSourceCache, resolveToolSources, sourceForDefinition } fr
 import { resolveToolManagerPolicy } from './tool-manager-policy.js'
 
 export const name = 'dsh-capability-manager'
-export const inject = ['connection', 'agentPresets', 'agents', 'workspaceRegistry', 'skills', 'tools', 'systemPrompt', 'agentDefaultModel', 'llm', 'pluginManager']
+export const inject = ['connection', 'agentPresets', 'agents', 'workspaceRegistry', 'skills', 'tools', 'systemPrompt', 'agentDefaultModel', 'llm', 'pluginManager', 'workingDirectory']
 
 const presetNames = { standard: '标准模式', ptc: 'PTC 模式', minimal: '极简模式', cordis: '创造模式', creative: '创造模式' }
 const globalHome = () => resolve(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'))
@@ -41,7 +42,7 @@ function validatedPolicy(draft, saved, tools, skills) {
         draft[field].some(value => typeof value !== 'string' || !value || value.length > 256)) {
       throw makeError('无效的能力清单')
     }
-    const editable = new Set(rows.filter(row => row.available && !row.fixed).map(row => row.name))
+    const editable = new Set(rows.filter(row => (row.editable ?? row.available) && !row.fixed).map(row => row.name))
     clean[field] = [...new Set([...saved[field].filter(value => !editable.has(value)), ...draft[field].filter(value => editable.has(value))])]
   }
   return { ...clean, importedSkills: saved.importedSkills }
@@ -51,18 +52,28 @@ export async function apply(ctx) {
   const home = globalHome()
   const store = await openPolicyStore(join(home, 'dsh-capability-manager.json'))
   const policies = new WeakMap()
+  const assembledSkills = new WeakMap()
+  const catalogStep = new AsyncLocalStorage()
   const firstSystemSections = new WeakMap()
-  const previewing = new WeakSet()
   const collected = new WeakSet()
   const recording = new Map()
   const recordsDir = join(home, 'capability-manager-first-requests')
   const settingRestrictions = new WeakMap()
   const removedOnDispose = new Set()
   let toolRegistryRevision = 0
-  const refreshSkillMethods = applySkillVisibility(ctx.skills, scope => policies.get(scope))
+  const restoreSkillCatalog = applySkillCatalogVisibility(ctx.skills, options => {
+    const step = catalogStep.getStore()
+    return step && step.agent === options?.scope && step.signal === options.signal ? step.policy : undefined
+  })
+  const removeSkillGuard = ctx.tools.guard?.(execution => {
+    if (!execution.agent || execution.name !== 'skill' || typeof execution.arguments?.name !== 'string') return
+    const policy = policies.get(execution.agent)
+    if (policy && !skillEnabled(policy, execution.arguments.name)) return '此技能的模型调用已关闭'
+  })
   const restoreToolView = applyScopedToolVisibility(ctx.tools, scope => policies.get(scope))
   ctx.effect(() => () => {
-    refreshSkillMethods()
+    restoreSkillCatalog()
+    removeSkillGuard?.()
     restoreToolView()
     for (const dispose of removedOnDispose) dispose()
   }, 'capability-manager.runtime')
@@ -98,10 +109,7 @@ export async function apply(ctx) {
       removedOnDispose.add(dispose)
       settingRestrictions.set(agent, dispose)
     }
-    policies.set(agent, {
-      ...policy,
-      supportsSkills: availableTools.some(tool => tool.name === 'skill') && !policy.disabledTools.includes('skill'),
-    })
+    policies.set(agent, policy)
   }
 
   ctx.on('agent/created', ({ agent, source }) => {
@@ -115,15 +123,30 @@ export async function apply(ctx) {
     const dispose = agent && settingRestrictions.get(agent)
     if (dispose) dispose()
   })
-  ctx.on('system-prompt/assemble', async (presentation, { scope }, next) => {
+  ctx.on('system-prompt/assemble', async (_presentation, { scope, signal, toolSet, toolStep }, next) => {
     const result = await next()
-    if (scope && policies.has(scope) && !previewing.has(scope) && !collected.has(scope) && !firstSystemSections.has(scope)) {
+    if (scope && signal && policies.has(scope)) {
+      const skill = ctx.tools.get?.('skill', scope)
+      const supportsSkills = toolSet?.view(scope)?.has('skill')
+        ?? (toolStep && Boolean(skill && toolStep.declares(skill)))
+      if (supportsSkills !== undefined) assembledSkills.set(scope, { signal, supportsSkills })
+    }
+    if (scope && policies.has(scope) && !collected.has(scope) && !firstSystemSections.has(scope)) {
       firstSystemSections.set(scope, result.sections.map(section => ({
         name: section.name, text: textOf(section, result.variables),
       })).filter(section => section.text))
     }
     return result
   })
+  // The host's catalog snapshot and manual skill body lookup share this waterfall.
+  // Limit filtering to the step's snapshot; the model's tool body is guarded separately.
+  ctx.on('agent/pre-step', ({ agent, signal }, next) => {
+    const policy = policies.get(agent)
+    if (!policy) return next()
+    const assembly = assembledSkills.get(agent)
+    const supportsSkills = assembly?.signal === signal ? assembly?.supportsSkills : undefined
+    return catalogStep.run({ agent, signal, policy: { ...policy, supportsSkills } }, next)
+  }, { prepend: true })
   const recordPath = id => typeof id === 'string' && /^session-[a-z0-9-]{8,120}$/i.test(id)
     ? join(recordsDir, `${id}.json`) : undefined
 
@@ -157,7 +180,8 @@ export async function apply(ctx) {
       presetId: measured.presetId, workspaceId: measured.workspaceId, workspaceName: workspace?.title,
       model: measured.request.model, provider: measured.request.provider,
       inputTokens: measured.measured.totals.providerUsageInputTokens,
-      budget: formatBudget(measured, measured.count),
+      budget: { ...formatBudget(measured, measured.count),
+        toolNames: measured.measured.toolRows.map(tool => tool.name), skillNames: measured.skillNames },
     }
     await mkdir(recordsDir, { recursive: true })
     const file = recordPath(session.id)
@@ -186,6 +210,11 @@ export async function apply(ctx) {
     }
   }
 
+  async function reviewRecord(sessionId, workspaceId, workspaces = ctx.workspaceRegistry.list()) {
+    const owner = workspaces.find(workspace => workspace.sessionIds.includes(sessionId))
+    return (owner?.id ?? '') === (workspaceId ?? '') ? getRecord(sessionId) : undefined
+  }
+
   async function state(body, save = false) {
     const all = await ctx.agentPresets.list()
     const presets = all.map(preset => ({
@@ -194,20 +223,18 @@ export async function apply(ctx) {
     }))
     const allWorkspaces = ctx.workspaceRegistry.list()
     const workspaces = allWorkspaces.map(workspace => ({ id: workspace.id, name: workspace.title }))
-    const activeWorkspace = allWorkspaces.find(workspace => workspace.sessionIds.includes(body.sessionId))
-    const workspaceId = body.workspaceId ?? activeWorkspace?.id ?? ''
+    const workspaceId = body.workspaceId ?? ''
     const workspace = allWorkspaces.find(row => row.id === workspaceId)
     if (workspaceId && !workspace) throw makeError('所选工作区不存在')
     const presetId = body.presetId || ctx.agentPresets.defaultId || presets.find(preset => preset.available)?.id || ''
     const preset = presets.find(row => row.id === presetId)
     if (body.presetId && !preset) throw makeError('所选 Agent 预设不存在')
     const policy = store.get(presetId)
-    const actual = await getRecord(body.sessionId)
+    const actual = await reviewRecord(body.sessionId, workspaceId, allWorkspaces)
     const shell = { presets, presetId, workspaces, workspaceId, policy, toolRegistryRevision, actual }
-    const emptyBudget = { count: 0, categoryCounts: { tool: 0, mcp: 0, skill: 0, runCode: 0 }, capability: 0, total: 0, breakdown: [] }
     if (!preset?.available) {
       if (save) throw makeError(preset?.reason ?? '当前没有可用的 Agent 预设')
-      return { ...shell, tools: [], skills: [], budget: emptyBudget, savedBudget: emptyBudget,
+      return { ...shell, tools: [], skills: [], budget: null, savedBudget: null,
         supportsSkills: false, pricing: { status: '默认模型不可用' } }
     }
 
@@ -221,75 +248,43 @@ export async function apply(ctx) {
       } catch (error) {
         if (error.code !== 'ENOENT') ctx.logger.debug(`Windows MCP settings: ${String(error)}`)
       }
-      const facts = await inspectPreset(ctx, scope, workspace?.path, model, windowsSettings)
+      const cwd = workspace?.path ?? ctx.workingDirectory?.defaultDirectory
+      const facts = await inspectPreset(ctx, scope, cwd, model, windowsSettings)
       const managerPolicy = await resolveToolManagerPolicy(ctx, scope, presetId, facts.defaults, home)
       facts.toolManagerPolicy = managerPolicy
-      let liveAgent
-      let liveModel
-      let resolvedToolSet
+      const sources = await resolveToolSources(ctx, scope, facts.defaults)
+      const buildPreview = previewPolicy => preview(ctx, facts, previewPolicy, [], sdkDeclarations, sources)
+      const baseline = await buildPreview(policy)
+      const draft = body.draft ? validatedPolicy(body.draft, policy, baseline.tools, baseline.skills) : policy
+      if (save && !body.draft) throw makeError('缺少待保存的预设开关')
+      const current = body.draft ? await buildPreview(draft) : baseline
+      if (save) await store.save(presetId, draft)
+      const budget = previewBudget(current)
+      const savedBudget = save ? budget : previewBudget(baseline)
+      let pricing
       try {
-        liveAgent = body.sessionId ? ctx.agents.get(body.sessionId) : undefined
-        const agentPreset = liveAgent && ctx.agentPresets.composedPreset(liveAgent.ctx)
-        liveModel = liveAgent?.model?.current?.()
-        const sameWorkspace = activeWorkspace
-          ? activeWorkspace.id === workspaceId && liveAgent?.session?.header?.cwd === workspace?.path
-          : !workspaceId && !activeWorkspace
-        if (liveAgent && agentPreset === presetId && sameWorkspace) {
-          if (liveModel?.provider && liveModel?.model && typeof restoreToolView.resolve === 'function') {
-            resolvedToolSet = await restoreToolView.resolve({
-              agent: liveAgent, modelSelection: liveModel, signal: new AbortController().signal,
-            })
-            facts.previewScope = liveAgent
-            facts.resolvedToolSet = resolvedToolSet
-            facts.model = liveModel
-          } else {
-            facts.conditionalNames = new Set(facts.defaults.map(tool => tool.name))
-          }
-        }
+        const present = !!model && ctx.llm.listProviders().some(provider => provider.id === model.provider)
+        pricing = pricingError ? { status: '无法读取默认模型' } : quoteMonthly(model, budget.capability - savedBudget.capability, budget.total, present)
       } catch {
-        if (liveAgent) facts.conditionalNames = new Set(facts.defaults.map(tool => tool.name))
+        pricing = { status: '无法读取默认模型' }
       }
-      if (body.sessionId && !resolvedToolSet) {
-        facts.conditionalNames = new Set([
-          ...(facts.conditionalNames ?? []), ...facts.defaults.map(tool => tool.name),
-        ])
-      }
-      const sourceDefinitions = [...facts.defaults]
-      const resolvedDefinitions = resolvedToolSet?.view?.(liveAgent)?.values?.()
-      if (resolvedDefinitions) {
-        const known = new Set(sourceDefinitions.map(tool => tool.name))
-        for (const tool of resolvedDefinitions) if (!known.has(tool.name)) sourceDefinitions.push(tool)
-      }
-      const sources = await resolveToolSources(ctx, liveAgent?.ctx ?? scope, sourceDefinitions)
-      const buildPreview = async previewPolicy => {
-        if (facts.previewScope) previewing.add(facts.previewScope)
-        try { return await preview(ctx, facts, previewPolicy, [], sdkDeclarations, sources) }
-        finally { if (facts.previewScope) previewing.delete(facts.previewScope) }
-      }
-      try {
-        const baseline = await buildPreview(policy)
-        const draft = body.draft ? validatedPolicy(body.draft, policy, baseline.tools, baseline.skills) : policy
-        if (save && !body.draft) throw makeError('缺少待保存的预设开关')
-        const current = body.draft ? await buildPreview(draft) : baseline
-        if (save) await store.save(presetId, draft)
-        const budget = formatBudget({ ...current.measured, categoryCounts: current.categoryCounts }, current.count)
-        const savedBudget = save ? budget : formatBudget({ ...baseline.measured, categoryCounts: baseline.categoryCounts }, baseline.count)
-        let pricing
-        try {
-          const pricingModel = facts.model ?? model
-          const present = !!pricingModel && ctx.llm.listProviders().some(provider => provider.id === pricingModel.provider)
-          pricing = pricingError && !facts.model ? { status: '无法读取默认模型' } : quoteMonthly(pricingModel, budget.capability - savedBudget.capability, budget.total, present)
-        } catch {
-          pricing = { status: '无法读取默认模型' }
-        }
 
-        return { ...shell, policy: save ? store.get(presetId) : policy, tools: current.tools, skills: current.skills,
-          supportsSkills: current.supportsSkills,
-          budget, savedBudget, pricing }
-      } finally {
-        resolvedToolSet?.dispose?.()
-      }
+      return { ...shell, policy: save ? store.get(presetId) : policy, tools: current.tools, skills: current.skills,
+        supportsSkills: current.supportsSkills,
+        budget, savedBudget, pricing }
     })
+  }
+
+  function previewBudget(result) {
+    const budget = formatBudget({ ...result.measured, categoryCounts: result.categoryCounts }, result.count)
+    const unresolvedCategories = new Set()
+    for (const tool of result.tools) {
+      if (!tool.conditional) continue
+      unresolvedCategories.add(tool.group === 'mcp' ? 'mcp' : 'tool')
+      if (tool.name === 'skill') unresolvedCategories.add('skill')
+    }
+    return { ...budget, unresolvedCategories: [...unresolvedCategories],
+      toolNames: result.measured.toolRows.map(tool => tool.name), skillNames: result.skillNames }
   }
 
   async function pluginVersion() {
@@ -334,6 +329,7 @@ export async function apply(ctx) {
       try { body = JSON.parse(data) } catch { throw makeError('无效的 JSON 请求') }
       if (!body || typeof body !== 'object') throw makeError('无效的请求数据')
       if (body.action === 'catalog-revision') return Response.json({ revision: toolRegistryRevision })
+      if (body.action === 'actual') return Response.json({ actual: await reviewRecord(body.sessionId, body.workspaceId) })
       if (body.action === 'state' || body.action === 'save') return Response.json(await state(body, body.action === 'save'))
       if (body.action === 'plugin-version') return Response.json(await pluginVersion())
       if (body.action === 'search') return Response.json({ results: await searchSkills(body.source, body.query) })

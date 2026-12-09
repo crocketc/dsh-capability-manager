@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { inspectPreset, preview, applySkillVisibility } from '../src/host.js'
+import { inspectPreset, preview } from '../src/host.js'
 import { sdkDeclarations } from '../src/accounting.js'
 
 const discoveredSkills = [
@@ -20,14 +20,17 @@ function contextFor(definitions, skills = discoveredSkills) {
   }
 }
 
-test('a preset without the skill capability has an empty skill catalog and zero skill count', async () => {
+test('a preset without the skill capability displays discovered skills with no model injection', async () => {
   const ctx = contextFor([{ name: 'run_code', description: 'Run code', parameters: { type: 'object' } }])
   const facts = await inspectPreset(ctx, { id: 'minimal' }, undefined, undefined)
   const result = await preview(ctx, facts, {
     disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [],
   }, [], sdkDeclarations)
 
-  assert.deepEqual(result.skills, [])
+  assert.deepEqual(result.skills.map(({ name, available, enabled }) => ({ name, available, enabled })), [
+    { name: 'release-checklist', available: false, enabled: false },
+  ])
+  assert.equal(result.categoryCounts.skill, 0)
   assert.equal(result.count, 1)
   assert.equal(result.supportsSkills, false)
   assert.equal(result.measured.prompt.skillCatalogTokens, 0)
@@ -61,28 +64,23 @@ test('a skill-capable preset lists enabled catalog entries and omits disabled on
     disabledTools: ['skill'], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [],
   }, [], sdkDeclarations)
   assert.equal(skillToolOff.measured.prompt.skillCatalogTokens, 0)
+  assert.equal(skillToolOff.skills[0].available, false)
+  assert.equal(skillToolOff.skills[0].enabled, false)
   assert.equal(skillToolOff.count, 1, 'only the fixed run_code entry remains when the skill tool and catalog are absent')
   assert.deepEqual(skillToolOff.categoryCounts, { tool: 0, mcp: 0, skill: 0, runCode: 1 })
 })
 
-test('a disabled skill cannot be retrieved through either registry-backed loading path', async () => {
-  const available = new Map(discoveredSkills.map(skill => [skill.name, skill]))
-  const registry = {
-    get: async name => available.get(name),
-    list: async () => [...available.values()],
-    snapshot: async () => ({ skills: [...available.values()] }),
-  }
-  const scope = {}
-  const policy = { disabledSkills: ['release-checklist'], enabledSkills: [], importedSkills: [] }
-  applySkillVisibility(registry, key => key === scope ? policy : undefined)
-
-  const loadedBySkillTool = await registry.get('release-checklist', { scope })
-  const loadedBySlashCommand = await registry.get('release-checklist', { scope })
-  const listed = await registry.list({ scope })
-  const snapshot = await registry.snapshot({ scope })
-
-  assert.equal(loadedBySkillTool, undefined)
-  assert.equal(loadedBySlashCommand, undefined)
-  assert.deepEqual(listed, [])
-  assert.deepEqual(snapshot.skills, [])
+test('a manual-only skill is visible, locked off and absent from the request budget', async () => {
+  const manual = { name: 'manual-checklist', description: 'Run by hand.', source: 'project-dsh',
+    invocation: { modelInvocable: false, userInvocable: true } }
+  const ctx = contextFor([{ name: 'skill', description: 'Load a skill', parameters: {} }], [manual])
+  const facts = await inspectPreset(ctx, { id: 'standard' }, '/workspace', undefined)
+  const result = await preview(ctx, facts, {
+    disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [manual.name], importedSkills: [],
+  }, [], sdkDeclarations)
+  assert.deepEqual(result.skills.map(({ name, group, available, enabled, tokens }) => ({ name, group, available, enabled, tokens })), [
+    { name: manual.name, group: 'workspace', available: false, enabled: false, tokens: 0 },
+  ])
+  assert.equal(result.categoryCounts.skill, 0)
+  assert.equal(result.measured.prompt.skillCatalogTokens, 0)
 })

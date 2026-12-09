@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join, resolve, dirname } from 'node:path'
@@ -22,6 +22,16 @@ const handles = []
 try {
   workspace = await mkdtemp(join(tmpdir(), 'dsh-rc5-agent-workspace-'))
   process.env.DSH_HOME = home
+  process.env.DSH_AGENTS_HOME = join(home, 'agents')
+  for (const [root, name, permissions] of [
+    [join(home, 'skills'), 'fixture-global', ''],
+    [join(workspace, '.dsh', 'skills'), 'fixture-project', 'user-invocable: true\n'],
+    [join(workspace, '.dsh', 'skills'), 'fixture-manual', 'disable-model-invocation: true\nuser-invocable: true\n'],
+  ]) {
+    const directory = join(root, name)
+    await mkdir(directory, { recursive: true })
+    await writeFile(join(directory, 'SKILL.md'), `---\nname: ${name}\ndescription: Summary for ${name}.\n${permissions}---\nBODY_${name}\n`)
+  }
   const config = resolve(home, 'cordis.yml')
   await writeFile(config, '[]\n', 'utf8')
   const mcpControlFile = resolve(home, 'mcp-control.json')
@@ -264,11 +274,17 @@ try {
     return state
   }
   try {
+    const budgetWorkspace = await ctx.workspaceRegistry.create(workspace, 'Fixture')
+    const workspaceId = budgetWorkspace.id
     for (const presetId of ids) {
-      const savedState = await post({ action: 'save', presetId, draft: {
-        disabledTools, enabledTools: [], disabledSkills: [], enabledSkills: [],
+      const disabledSkills = presetId === 'standard' || presetId === 'ptc' ? ['fixture-project'] : []
+      const savedState = await post({ action: 'save', presetId, workspaceId, draft: {
+        disabledTools, enabledTools: [], disabledSkills, enabledSkills: [],
       } })
       assert.deepEqual(savedState.policy.disabledTools, disabledTools)
+      assert.deepEqual(savedState.policy.disabledSkills, disabledSkills)
+      const nativePreview = await post({ action: 'state', presetId, workspaceId })
+      const previewNames = [...nativePreview.budget.toolNames].sort()
       const sessionId = `session-${randomUUID()}`
       const handle = await ctx.agents.create({
         sessionId,
@@ -277,10 +293,9 @@ try {
         setup: async scope => { await ctx.agentPresets.mount(scope, presetId) },
       })
       handles.push(handle)
+      await budgetWorkspace.attachSession(sessionId)
       const agent = handle.agent
       assert.equal(ctx.agentPresets.composedPreset(agent.ctx), presetId, `${presetId}: the actual Agent joined this registry composition`)
-      const nativePreview = await post({ action: 'state', presetId, sessionId })
-      const previewNames = nativePreview.tools.filter(tool => tool.requestable).map(tool => tool.name).sort()
       const firstTurnStart = capturedRequests.length
       agent.followup({ content: [{ type: 'text', text: `Inspect ${presetId} request composition.` }], source: { kind: 'user' } })
       await agent.whenIdle()
@@ -289,17 +304,26 @@ try {
       assert.equal(firstTurnAgentRequests.length, 1, `${presetId}: first followup produces exactly one tool-bearing Agent request`)
       assert.equal(capturedRequests.filter(isAgentRequest).length, expectedAgentRequests, `${presetId}: captured first requests reach ${expectedAgentRequests} across the preset Agents exercised so far`)
       assertCapturedRequest(presetId, firstTurnAgentRequests[0], 1)
+      const firstRequestMessages = JSON.stringify(firstTurnAgentRequests[0].messages)
+      const catalogBlocks = [...firstRequestMessages.matchAll(/<available_skills>(.*?)<\/available_skills>/g)]
+      const capturedSkillNames = [...new Set(catalogBlocks.flatMap(([, block]) =>
+        [...block.matchAll(/- `([a-z0-9-]+)`:/g)].map(match => match[1])))].sort()
+      assert.deepEqual(capturedSkillNames, [...nativePreview.budget.skillNames].sort(), `${presetId}: first request skill names`)
+      assert.equal(capturedSkillNames.length, nativePreview.budget.categoryCounts.skill)
+      assert.doesNotMatch(firstRequestMessages, /BODY_fixture-/)
+      if (nativePreview.supportsSkills) {
+        assert.ok(nativePreview.skills.some(skill => skill.name === 'fixture-manual' && !skill.available), `${presetId}: discovered manual-only skill is locked`)
+      }
       if (presetId !== 'ptc') {
         assert.deepEqual(previewNames, firstTurnAgentRequests[0].tools.map(tool => tool.name).sort(),
-          `${presetId}: live-session native budget declarations match the same Agent's first captured request`)
+          `${presetId}: pre-session native budget declarations match the first captured request`)
       }
       if (presetId === 'ptc') {
         const request = firstTurnAgentRequests[0]
         const sdkNames = capturedPtcSdkNames(request)
-        const budgetSdkNames = nativePreview.tools.filter(tool => tool.name !== 'run_code' && tool.requestable)
-          .map(tool => tool.name).sort()
+        const budgetSdkNames = previewNames.filter(name => name !== 'run_code')
         assert.deepEqual(budgetSdkNames, sdkNames,
-          'live-session PTC budget names match the same Agent request SDK declarations')
+          'pre-session PTC budget names match the first request SDK declarations')
         assert.deepEqual(request.tools.map(tool => tool.name), ['run_code'],
           'the request header carries the fixed outer run_code schema separately')
         assert.equal(nativePreview.tools.filter(tool => tool.name === 'run_code' && tool.requestable).length, 1,
@@ -307,10 +331,13 @@ try {
         assert.equal(nativePreview.budget.categoryCounts.tool + nativePreview.budget.categoryCounts.mcp, sdkNames.length,
           'PTC SDK declarations are counted once by source category')
       }
-      const { actual } = await post({ action: 'state', presetId, sessionId })
+      const { actual } = await post({ action: 'actual', workspaceId, sessionId })
+      assert.deepEqual((await post({ action: 'state', presetId, workspaceId, sessionId })).budget, nativePreview.budget)
       assert.equal(actual?.inputTokens, 1234, `${presetId}: actual record retains reported input usage`)
       assert.equal(actual.provider, 'fixture')
       assert.equal(actual.model, 'fixture')
+      assert.deepEqual([...actual.budget.toolNames].sort(), previewNames)
+      assert.deepEqual([...actual.budget.skillNames].sort(), capturedSkillNames)
       assert.equal(actual.budget.categoryCounts.runCode, presetId === 'ptc' ? 1 : 0)
       if (presetId === 'ptc') {
         const sdkNames = capturedPtcSdkNames(firstTurnAgentRequests[0])
@@ -347,13 +374,19 @@ try {
         await lease[Symbol.asyncDispose]()
       }
       const secondTurnStart = capturedRequests.length
-      agent.followup({ content: [{ type: 'text', text: `Check ${presetId} request composition again.` }], source: { kind: 'user' } })
+      const gestures = disabledSkills.length ? ' /fixture-project /fixture-manual' : ''
+      agent.followup({ content: [{ type: 'text', text: `Check ${presetId} request composition again.${gestures}` }], source: { kind: 'user' } })
       await agent.whenIdle()
       expectedAgentRequests += 1
       const secondTurnAgentRequests = capturedRequests.slice(secondTurnStart).filter(isAgentRequest)
       assert.equal(secondTurnAgentRequests.length, 1, `${presetId}: second followup produces exactly one tool-bearing Agent request`)
       assert.equal(capturedRequests.filter(isAgentRequest).length, expectedAgentRequests, `${presetId}: captured requests reach ${expectedAgentRequests} across the preset Agents exercised so far`)
       assertCapturedRequest(presetId, secondTurnAgentRequests[0], 2)
+      if (gestures) {
+        const messages = JSON.stringify(secondTurnAgentRequests[0].messages)
+        assert.match(messages, /BODY_fixture-project/, `${presetId}: manual invocation loads the disabled skill`)
+        assert.match(messages, /BODY_fixture-manual/, `${presetId}: manual invocation loads a manual-only skill`)
+      }
       const toolSet = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })
       try {
         assert.ok(ctx.tools.executable('fixture_enabled', agent, toolSet), `${presetId}: ON tool resolves at the execution lookup`)
@@ -367,6 +400,17 @@ try {
           agent,
           toolSet,
         })
+        if (disabledSkills.length) {
+          const invoke = name => presetId === 'ptc'
+            ? execute('run_code', { code: `return await tools.skill({"name": "${name}"})`, description: 'Load fixture skill' })
+            : execute('skill', { name })
+          const blockedSkill = await invoke('fixture-project')
+          assert.equal(blockedSkill.results[0].result.isError, true, `${presetId}: model dispatch denies the disabled skill`)
+          assert.doesNotMatch(JSON.stringify(blockedSkill.results[0].result), /BODY_fixture-project/)
+          const enabledSkill = await invoke('fixture-global')
+          assert.equal(enabledSkill.results[0].result.isError, false, `${presetId}: model dispatch admits the enabled skill`)
+          assert.match(JSON.stringify(enabledSkill.results[0].result), /BODY_fixture-global/)
+        }
         if (windowsEntry && presetId === 'standard') {
           for (const name of windowsTools) {
             assert.equal(!!ctx.tools.executable(name, agent, toolSet), windowsNames.includes(name), `${windowsMode}: ${name} dispatch admission`)

@@ -86,19 +86,30 @@ test('the current default is offered only when the current sidebar row is visibl
 
   assert.equal(picker.selectedSessionId(undefined, 'current', options), undefined)
   assert.equal(picker.selectedSessionId(undefined, 'archived', options), 'archived')
-  assert.equal(picker.selectedSessionId('current', 'archived', options), 'archived')
+  assert.equal(picker.selectedSessionId('current', 'archived', options), undefined)
+  assert.equal(picker.selectedSessionId(null, 'archived', options), undefined)
 })
 
-test('budget and actual view changes preserve the selected record session', () => {
+test('selecting or clearing a session preserves the current detail view', () => {
   const picker = sessionPicker()
   const selected = { sessionId: undefined, showActual: false }
-  const actual = picker.selectionReducer(selected, { type: 'select', sessionId: 'session-a' })
-  const budget = picker.selectionReducer(actual, { type: 'toggle-view' })
-  const actualAgain = picker.selectionReducer(budget, { type: 'toggle-view' })
+  const budget = picker.selectionReducer(selected, { type: 'select', sessionId: 'session-a' })
+  const actual = picker.selectionReducer(budget, { type: 'toggle-view' })
+  const cleared = picker.selectionReducer(actual, { type: 'select', sessionId: '' })
 
-  assert.deepEqual(JSON.parse(JSON.stringify(actual)), { sessionId: 'session-a', showActual: true })
   assert.deepEqual(JSON.parse(JSON.stringify(budget)), { sessionId: 'session-a', showActual: false })
-  assert.deepEqual(JSON.parse(JSON.stringify(actualAgain)), { sessionId: 'session-a', showActual: true })
+  assert.deepEqual(JSON.parse(JSON.stringify(actual)), { sessionId: 'session-a', showActual: true })
+  assert.deepEqual(JSON.parse(JSON.stringify(cleared)), { sessionId: null, showActual: true })
+})
+
+test('review sessions follow workspace membership, including unassigned sessions', () => {
+  const picker = sessionPicker()
+  const list = state([session('a'), session('b'), session('unassigned')])
+  const workspaces = [{ workspaceId: 'A', sessionIds: ['a'] }, { workspaceId: 'B', sessionIds: ['b'] }]
+  const ids = workspaceId => Array.from(picker.options(list, [], 'default', key => key, workspaces, workspaceId), row => row.id)
+  assert.deepEqual(ids('A'), ['a'])
+  assert.deepEqual(ids('B'), ['b'])
+  assert.deepEqual(ids(''), ['unassigned'])
 })
 
 test('the private DSH view-store reader tracks live state and accepts only known archived filters', () => {

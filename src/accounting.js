@@ -357,9 +357,10 @@ export function readInitial(recordEvents, context = {}) {
     : undefined;
   const route = header.config ?? {};
   const requestPtcText = ptcSections.join('\n\n');
-  const skillCount = surface.reduce((count, event) => count +
-    (event.type === 'user/message' && event.data?.source?.kind === 'skill-catalog'
-      ? event.data.source.entries?.length ?? 0 : 0), 0);
+  const skillEntries = surface.flatMap(event =>
+    event.type === 'user/message' && event.data?.source?.kind === 'skill-catalog'
+      ? event.data.source.entries ?? [] : []);
+  const skillNames = skillEntries.map(entry => entry?.name).filter(name => typeof name === 'string');
   const measured = measureInitialRequest({
     request: { header: { reason: 'initial', startsSeries: true }, turn, step },
     promptParts,
@@ -373,7 +374,7 @@ export function readInitial(recordEvents, context = {}) {
     ...(providerUsage === undefined ? {} : { providerUsage }),
   });
   measured.prompt.workspaceSkillCatalogTokens += workspaceSkillCatalogTokens;
-  const { count, categoryCounts } = countRequestCapabilities(measured.toolRows, skillCount);
+  const { count, categoryCounts } = countRequestCapabilities(measured.toolRows, skillEntries.length);
 
   return {
     ...(context.presetId === undefined ? {} : { presetId: context.presetId }),
@@ -388,6 +389,7 @@ export function readInitial(recordEvents, context = {}) {
     measured,
     count,
     categoryCounts,
+    skillNames,
     ...(workspaceSkillCatalogTokens > 0 ? { workspaceSkillCatalogTokens } : {}),
   };
 }

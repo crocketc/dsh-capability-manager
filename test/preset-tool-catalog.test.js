@@ -416,8 +416,8 @@ test('the MCP catalog counts deferred declarations and withholds switches for ho
   assert.equal(byName.get('mcp__gated__snapshot').available, false)
   assert.equal(byName.get('mcp__gated__snapshot').enabled, false)
   assert.equal(byName.get('mcp__gated__snapshot').loaded, true)
-  assert.equal(byName.get('mcp__gated__snapshot').requestState, 'conditional')
-  assert.equal(byName.get('mcp__gated__snapshot').requestable, undefined)
+  assert.equal(byName.get('mcp__gated__snapshot').requestState, 'excluded')
+  assert.equal(byName.get('mcp__gated__snapshot').requestable, false)
   assert.equal(byName.get('mcp__deferred__search').available, false)
   assert.equal(byName.get('mcp__deferred__search').enabled, true)
   assert.equal(state.budget.categoryCounts.mcp, 3)
@@ -586,7 +586,7 @@ test('discovery-like names do not activate tool-manager rules without package ev
   assert.deepEqual([byName.get('tool_list').group, byName.get('tool_find').group], ['unknown', 'unknown'])
 })
 
-test('a matching session without a resolver-backed tool set marks the native estimate conditional', async t => {
+test('an unresolved or running review session cannot change the new-session budget', async t => {
   const { post, setAgent, scopes } = await runtime(t)
   const sessionId = 'session-12345678'
   setAgent(sessionId, {
@@ -596,11 +596,13 @@ test('a matching session without a resolver-backed tool set marks the native est
   })
 
   const state = await (await post({ action: 'state', presetId: 'minimal', sessionId })).json()
-  assert.ok(state.tools.every(tool => tool.requestState === 'conditional'))
-  assert.equal(state.budget.count, 0)
+  const unselected = await (await post({ action: 'state', presetId: 'minimal' })).json()
+  assert.deepEqual(state.tools, unselected.tools)
+  assert.deepEqual(state.budget, unselected.budget)
+  assert.equal(state.budget.count, 1)
 })
 
-test('the exact live resolver set takes precedence over stale tool-manager fallback state', async t => {
+test('an existing agent tool set cannot override the first-step tool-manager policy', async t => {
   const { post, setAgent, scopes } = await runtime(t, {
     packages: [toolManagerPackage],
     plugins: activeToolManager, bundles: installedToolManager,
@@ -624,10 +626,10 @@ test('the exact live resolver set takes precedence over stale tool-manager fallb
 
   const state = await (await post({ action: 'state', presetId: 'minimal', sessionId })).json()
   const byName = new Map(state.tools.map(tool => [tool.name, tool]))
-  assert.equal(byName.get('tool_list').requestState, 'included', 'the current Agent resolver wins over its stale config snapshot')
-  assert.equal(byName.get('tool_list').available, true, 'the current Agent resolver also supersedes stale fallback availability')
+  assert.equal(byName.get('tool_list').requestState, 'excluded')
+  assert.equal(byName.get('tool_list').available, false)
   assert.equal(byName.get('tool_find').requestState, 'excluded')
-  assert.equal(state.budget.count, 2)
+  assert.equal(state.budget.count, 1)
 })
 
 test('ordinary on-demand groups expose tool_list and keep tool_find out of the native request', async t => {

@@ -17,12 +17,14 @@ async function runtime(t, { preset = 'standard', supportsSkills = false, disable
   })
   const handlers = new Map()
   let route
+  let guard
   let masked = new Set()
   const agent = { ctx: { tools: { restrict({ deny }) { masked = new Set(deny); return () => masked.clear() } } } }
   const other = { ctx: {} }
   const inherited = [{ name: 'global-tool' }, ...(supportsSkills ? [{ name: 'skill' }] : [])]
   const own = [{ name: 'local-tool' }]
   const tools = {
+    guard(handler) { guard = handler; return () => { guard = undefined } },
     view(scope) {
       // RC5's native mask applies to inherited entries; local registrations are appended afterward.
       const visible = new Map([...inherited.filter(tool => scope !== agent || !masked.has(tool.name)),
@@ -57,7 +59,7 @@ async function runtime(t, { preset = 'standard', supportsSkills = false, disable
   const store = await openPolicyStore(file)
   await store.save(preset, { disabledTools: ['global-tool', 'local-tool'], disabledSkills })
   await apply(ctx)
-  return { agent, other, ctx, home, file, handlers, post: body => route(new Request('http://localhost/plugin', {
+  return { agent, other, ctx, home, file, handlers, denial: input => guard?.(input), post: body => route(new Request('http://localhost/plugin', {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-capability-manager': '1' },
     body: JSON.stringify(body),
   })) }
@@ -71,23 +73,29 @@ test('a disabled scoped tool is absent from declarations and execution only in t
   assert.equal(ctx.tools.executable('local-tool', other)?.name, 'local-tool')
 })
 
-test('an unsupported preset cannot load skill bodies through agent retrieval', async t => {
+test('skill discovery and user-invoked retrieval remain available outside model assembly', async t => {
   const { agent, ctx, handlers } = await runtime(t, { preset: 'minimal' })
   handlers.get('agent/created')({ agent, source: 'startup' })
 
-  assert.equal(await ctx.skills.get('release-checklist', { scope: agent }), undefined)
-  assert.deepEqual(await ctx.skills.list({ scope: agent }), [])
+  assert.equal((await ctx.skills.get('release-checklist', { scope: agent })).name, 'release-checklist')
+  assert.deepEqual((await ctx.skills.list({ scope: agent })).map(skill => skill.name), ['release-checklist'])
 })
 
-test('a supported preset enforces each disabled skill at the retrieval boundary', async t => {
-  const { agent, other, ctx, handlers } = await runtime(t, {
+test('a disabled skill is blocked in the model catalog and tool dispatch but stays manually accessible', async t => {
+  const { agent, other, ctx, handlers, denial } = await runtime(t, {
     preset: 'standard', supportsSkills: true, disabledSkills: ['release-checklist'],
   })
   handlers.get('agent/created')({ agent, source: 'startup' })
 
-  assert.equal(await ctx.skills.get('release-checklist', { scope: agent }), undefined)
-  assert.deepEqual(await ctx.skills.list({ scope: agent }), [])
-  assert.equal((await ctx.skills.get('release-checklist', { scope: other }))?.name, 'release-checklist')
+  const signal = new AbortController().signal
+  await handlers.get('agent/pre-step')({ agent, signal }, async () => {
+    const lookup = { scope: agent, signal }
+    assert.deepEqual((await ctx.skills.snapshot(lookup)).skills, [])
+    assert.equal((await ctx.skills.get('release-checklist', lookup)).name, 'release-checklist')
+  })
+  assert.ok(denial({ agent, name: 'skill', arguments: { name: 'release-checklist' } }))
+  assert.equal(denial({ agent: other, name: 'skill', arguments: { name: 'release-checklist' } }), undefined)
+  assert.deepEqual((await ctx.skills.snapshot({ scope: agent })).skills.map(skill => skill.name), ['release-checklist'])
 })
 
 test('a destination appearing between duplicate detection and publication does not persist an import', async t => {

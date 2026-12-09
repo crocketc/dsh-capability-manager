@@ -89,9 +89,6 @@ export function applyScopedToolVisibility(api, policyForScope) {
     const restore = () => {
       if (owner.resolve === patched) owner.resolve = originalResolve
     }
-    // Preserve earlier DSH and tool-manager filters while bypassing only this
-    // plugin's capability-policy projection for a virtual budget draft.
-    restore.resolve = args => originalResolve.apply(api, [args])
     return restore
   }
 
@@ -119,30 +116,19 @@ export function applyScopedToolVisibility(api, policyForScope) {
   }
 }
 
-export function applySkillVisibility(registry, policyForScope) {
-  const originals = Object.fromEntries(['get', 'list', 'snapshot'].map(name => [name, registry[name]]))
-  const replacements = {
-    get: async function (name, options) {
-      const policy = policyForScope(options?.scope)
-      if (policy && !skillEnabled(policy, name)) return undefined
-      return originals.get.call(this, name, options)
-    },
-    list: async function (options) {
-      const policy = policyForScope(options?.scope)
-      const value = await originals.list.call(this, options)
-      return policy ? value.filter(skill => skillEnabled(policy, skill.name)) : value
-    },
-    snapshot: async function (options) {
-      const policy = policyForScope(options?.scope)
-      const value = await originals.snapshot.call(this, options)
-      return policy ? { ...value, skills: value.skills.filter(skill => skillEnabled(policy, skill.name)) } : value
-    },
+export function applySkillCatalogVisibility(registry, policyForSnapshot) {
+  const owner = methodOwner(registry, 'snapshot')
+  const original = owner?.snapshot
+  if (typeof original !== 'function') return () => {}
+  async function snapshot(options) {
+    const policy = policyForSnapshot(options)
+    if (policy?.supportsSkills === false) return { skills: [], complete: true }
+    const value = await original.call(this, options)
+    return policy ? { ...value, skills: value.skills.filter(skill => skillEnabled(policy, skill.name)) } : value
   }
-  for (const name of Object.keys(replacements)) registry[name] = replacements[name]
+  owner.snapshot = snapshot
   return () => {
-    for (const name of Object.keys(replacements)) {
-      if (registry[name] === replacements[name]) registry[name] = originals[name]
-    }
+    if (owner.snapshot === snapshot) owner.snapshot = original
   }
 }
 
@@ -181,10 +167,27 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings) {
   const defaults = readDefinitions(api, scope)
   const registrations = api.view?.(scope)?.registrations
   const windowsGate = hasWindowsGate(api, defaults)
-  const conditionalNames = new Set(defaults.filter(tool => registrations?.get(tool.name)?.when).map(tool => tool.name))
+  const conditionalNames = new Set()
+  const excludedNames = new Set()
+  const activation = {
+    modelSelection: model,
+    signal: new AbortController().signal,
+    get agent() { throw new Error('A budget has no live Agent') },
+  }
+  for (const tool of defaults) {
+    const registration = registrations?.get(tool.name)
+    if (!registration?.when) continue
+    // DSH predicates may read the captured model without requiring an Agent.
+    // Agent-dependent or failed checks remain unresolved in a budget.
+    try {
+      if (!await registration.when(activation)) excludedNames.add(tool.name)
+    } catch {
+      conditionalNames.add(tool.name)
+    }
+  }
   const editableNames = new Set(defaults.filter(tool => canManageTool(tool, registrations?.get(tool.name), windowsGate)).map(tool => tool.name))
   const requestableNames = new Set(defaults.filter(tool => {
-    if (conditionalNames.has(tool.name)) return false
+    if (conditionalNames.has(tool.name) || excludedNames.has(tool.name)) return false
     if (!windowsGate || !isWindowsTool(tool.name)) return true
     // dsh-windows-mcp 0.2.18 applies this restriction as each Agent is created.
     return windowsSettings?.defaultGrant === true && (tool.name === 'windows_desktop') === (windowsSettings.lazyTools !== false)
@@ -195,26 +198,16 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings) {
   const runCode = ptc ? (legacy ? root.describe(defaults).schemas : api.getAll(scope).map(projected))
     .find(tool => tool.name === 'run_code') : undefined
   const supportsSkills = defaults.some(tool => tool.name === 'skill')
-  const skills = supportsSkills ? await ctx.skills.list({ scope, cwd }) : []
+  const skills = await ctx.skills.list({ scope, cwd })
   return { legacy, defaults, requestableNames, editableNames, conditionalNames, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
 }
 
 export async function preview(ctx, facts, policy, _globalDefinitions, declarations, sources) {
   const { legacy, defaults, requestableNames = new Set(defaults.map(tool => tool.name)), editableNames = requestableNames, conditionalNames, ptcSection, ptc, runCode, skills, supportsSkills, scope, model } = facts
-  const assemblyScope = facts.previewScope ?? scope
-  const resolvedView = facts.resolvedToolSet?.view?.(assemblyScope)
-  const resolvedNames = resolvedView instanceof Map ? new Set(resolvedView.keys()) : undefined
   const managerHidden = facts.toolManagerPolicy?.hiddenNames ?? new Set()
-  const nativeNames = resolvedNames ?? new Set([...requestableNames].filter(name => !managerHidden.has(name)))
-  const managerConditional = resolvedNames ? new Set() : (facts.toolManagerPolicy?.conditionalNames ?? new Set())
-  const effectiveConditionalNames = resolvedNames
-    ? new Set()
-    : new Set([...(conditionalNames ?? []), ...managerConditional])
-  const definitions = [...defaults]
-  if (resolvedView) {
-    const known = new Set(definitions.map(tool => tool.name))
-    for (const [name, tool] of resolvedView) if (!known.has(name)) definitions.push(tool)
-  }
+  const nativeNames = new Set([...requestableNames].filter(name => !managerHidden.has(name)))
+  const effectiveConditionalNames = new Set([...(conditionalNames ?? []), ...(facts.toolManagerPolicy?.conditionalNames ?? [])])
+  const definitions = defaults
   const defaultByName = new Map(definitions.map(tool => [tool.name, tool]))
   const fixed = name => reservedTools.has(name)
   const selected = new Map(definitions.filter(tool => nativeNames.has(tool.name)
@@ -222,22 +215,12 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
     && (fixed(tool.name) || !editableNames.has(tool.name) || toolEnabled(policy, tool.name, true))).map(tool => [tool.name, tool]))
   const exposed = [...selected.values()]
   const map = new Map(exposed.map(tool => [tool.name, tool]))
-  const legacySet = { view: key => key === assemblyScope ? map : new Map() }
+  const legacySet = { view: key => key === scope ? map : new Map() }
   const transport = defaultByName.get('run_code')
-  const step = { agent: assemblyScope, declarations: ptc ? [transport] : exposed, declares: tool => tool === transport || map.get(tool.name) === tool }
-  let previewSet
-  if (resolvedView) {
-    const selectedNames = new Set(selected.keys())
-    previewSet = {
-      dispose() {},
-      view: key => key === assemblyScope
-        ? new Map([...resolvedView].filter(([name]) => selectedNames.has(name)))
-        : new Map(),
-    }
-  }
+  const step = { agent: scope, declarations: ptc ? [transport] : exposed, declares: tool => tool === transport || map.get(tool.name) === tool }
   const assembly = await ctx.systemPrompt.assemble({
-    scope: assemblyScope, modelSelection: model,
-    ...(previewSet ? { toolSet: previewSet } : legacy ? { toolSet: legacySet } : { toolStep: step }),
+    scope, modelSelection: model,
+    ...(legacy ? { toolSet: legacySet } : { toolStep: step }),
   })
   const tools = new Map()
   const groups = new Map()
@@ -247,8 +230,7 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
     const group = sourceInfo.group
     groups.set(tool.name, group)
     const inPreset = defaultByName.has(tool.name)
-    const available = inPreset && editableNames.has(tool.name)
-      && (resolvedNames !== undefined || !managerHidden.has(tool.name))
+    const available = inPreset && editableNames.has(tool.name) && !managerHidden.has(tool.name)
     const conditional = effectiveConditionalNames.has(tool.name)
     const requestable = conditional ? undefined : selected.has(tool.name)
     tools.set(tool.name, {
@@ -281,18 +263,6 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
       }
     }
   }
-  const skillRows = (supportsSkills ? skills : []).map(skill => {
-    const workspace = isWorkspaceSkill(skill)
-    const available = defaultByName.has('skill') && (skill.invocation?.modelInvocable !== false || skill.invocation?.userInvocable !== false)
-    return {
-      name: skill.name, description: skill.description, group: workspace ? 'workspace' : 'global',
-      source: skill.source, workspace, available, modelInvocable: skill.invocation?.modelInvocable !== false,
-      defaultEnabled: available && !policy.importedSkills.includes(skill.name), enabled: available && skillEnabled(policy, skill.name),
-      tokens: estimateTextTokens(skillLine(skill)),
-      line: skillLine(skill),
-    }
-  })
-  const visibleSkills = selected.has('skill') ? skillRows.filter(skill => skill.enabled && skill.modelInvocable) : []
   const systemParts = []
   let sdkText
   for (const section of assembly.sections) {
@@ -305,10 +275,28 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
   if (contexts.length) systemParts.push({ kind: 'automatic',
     text: `<system-reminder>\nThe following information describes your current session:\n\n${contexts.join('\n\n')}\n</system-reminder>`,
   })
-  if (visibleSkills.length) systemParts.push({ kind: 'skill-catalog', text: initialSkillCatalog(visibleSkills.map(skill => skill.line)) })
   const fragments = sdkText ? declarations(sdkText, groups) : []
   const sdkTools = [...new Set(fragments.map(fragment => fragment.name))]
   const schemas = ptc ? (runCode ? [runCode] : []) : assembly.tools
+  const skillInRequest = ptc ? sdkTools.includes('skill') : schemas.some(schema => schema.name === 'skill')
+  const skillRows = skills.map(skill => {
+    const workspace = isWorkspaceSkill(skill)
+    const modelInvocable = skill.invocation?.modelInvocable !== false
+    const editable = modelInvocable && nativeNames.has('skill') && !effectiveConditionalNames.has('skill')
+    const available = modelInvocable && skillInRequest
+    const reason = available ? undefined : !modelInvocable
+      ? (skill.invocation?.userInvocable ? '此技能仅支持手动调用' : '此技能不支持模型调用')
+      : supportsSkills ? '当前首请求不包含 skill 能力' : '当前预设不支持模型侧技能调用'
+    const line = available ? skillLine(skill) : ''
+    return {
+      name: skill.name, description: skill.description, group: workspace ? 'workspace' : 'global',
+      source: skill.source, workspace, available, editable, reason,
+      defaultEnabled: available && !policy.importedSkills.includes(skill.name), enabled: available && skillEnabled(policy, skill.name),
+      tokens: line ? estimateTextTokens(line) : 0, line,
+    }
+  })
+  const visibleSkills = skillRows.filter(skill => skill.enabled)
+  if (visibleSkills.length) systemParts.push({ kind: 'skill-catalog', text: initialSkillCatalog(visibleSkills.map(skill => skill.line)) })
   const measured = measureInitialRequest({
     request: catalogRequest, promptParts: systemParts,
     tools: [
@@ -324,7 +312,8 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
   const { count, categoryCounts } = countRequestCapabilities(measured.toolRows, visibleSkills.length)
   return {
     measured, tools: [...tools.values()], groups,
-    skills: skillRows.map(({ line, modelInvocable, workspace, ...row }) => row), supportsSkills,
+    skills: skillRows.map(({ line, workspace, ...row }) => row), supportsSkills,
+    skillNames: visibleSkills.map(skill => skill.name),
     count, categoryCounts,
   }
 }

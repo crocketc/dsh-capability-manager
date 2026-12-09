@@ -87,12 +87,16 @@ const sessionPicker = {
     return session?.id
   },
 
-  options(sessions, archivedSessionIds, archivedFilter, t) {
+  options(sessions, archivedSessionIds, archivedFilter, t, workspaces = [], workspaceId = '') {
     const archived = new Set(archivedSessionIds ?? [])
+    const workspaceSessions = new Set(workspaces
+      .filter(row => !workspaceId || row.workspaceId === workspaceId)
+      .flatMap(row => row.sessionIds))
     const current = this.currentSidebarSessionId(sessions)
     return (sessions?.ids ?? []).flatMap(id => {
       const row = sessions.byId?.[id]
       if (!row || row.origin === 'subagent' || row.origin === 'side' || (row.blank && row.id !== current)) return []
+      if (workspaceSessions.has(id) !== !!workspaceId) return []
       const isArchived = archived.has(row.id)
       if (archivedFilter === 'only' ? !isArchived : archivedFilter !== 'show' && isArchived) return []
       return [{ id: row.id, label: row.blank ? t('session.new') : row.title || t('session.untitled') }]
@@ -100,14 +104,14 @@ const sessionPicker = {
   },
 
   selectedSessionId(explicitSessionId, currentSessionId, visibleOptions) {
-    if (visibleOptions.some(row => row.id === explicitSessionId)) return explicitSessionId
-    return visibleOptions.some(row => row.id === currentSessionId) ? currentSessionId : undefined
+    const candidate = explicitSessionId === undefined ? currentSessionId : explicitSessionId
+    return visibleOptions.some(row => row.id === candidate) ? candidate : undefined
   },
 
   selectionReducer(state, action) {
     switch (action.type) {
       case 'select':
-        return { sessionId: action.sessionId || undefined, showActual: !!action.sessionId }
+        return { ...state, sessionId: action.sessionId || null }
       case 'toggle-view':
         return { ...state, showActual: !state.showActual }
       default:
@@ -169,6 +173,10 @@ function apply(ctx) {
 
   function Panel({ useSessions, useWorkspaces, t }) {
     const [data, setData] = useState(null)
+    const [selection, setSelection] = useState({})
+    const [budgetStatus, setBudgetStatus] = useState('loading')
+    const [record, setRecord] = useState(null)
+    const [recordRevision, setRecordRevision] = useState(0)
     const [pluginVersion, setPluginVersion] = useState({ version: PLUGIN_VERSION })
     const [draft, setDraft] = useState(null)
     const [savedPolicy, setSavedPolicy] = useState(null)
@@ -194,21 +202,22 @@ function apply(ctx) {
     const [searching, setSearching] = useState(false)
     const seq = useRef(0)
     const debounce = useRef(null)
-    const refreshTimer = useRef(null)
     const feedbackTimer = useRef(null)
     const refreshGeneration = useRef(0)
     const searchSeq = useRef(0)
     const updateInFlight = useRef(false)
     const updateController = useRef(null)
     const sessions = useSessions(state => state)
-    const archivedSessionIds = useWorkspaces(state => state.archivedSessionIds)
+    const { items: workspaces, archivedSessionIds } = useWorkspaces(state => state)
     const [archivedFilter, setArchivedFilter] = useState(() => sessionPicker.readArchivedFilter(ctx.slots))
     const [recordSelection, dispatchRecordSelection] = useReducer(sessionPicker.selectionReducer, { sessionId: undefined, showActual: false })
-    const sessionOptions = sessionPicker.options(sessions, archivedSessionIds, archivedFilter, t)
+    const workspaceId = selection.workspaceId ?? data?.workspaceId ?? ''
+    const presetId = selection.presetId ?? data?.presetId ?? ''
+    const sessionOptions = sessionPicker.options(sessions, archivedSessionIds, archivedFilter, t, workspaces, workspaceId)
     const activeSession = sessionPicker.currentSidebarSessionId(sessions)
-    const currentVisibleSession = sessionPicker.selectedSessionId(undefined, activeSession, sessionOptions)
-    const sessionId = sessionPicker.selectedSessionId(recordSelection.sessionId, currentVisibleSession, sessionOptions)
+    const sessionId = sessionPicker.selectedSessionId(recordSelection.sessionId, activeSession, sessionOptions)
     const showActual = recordSelection.showActual
+    const currentRecord = record?.sessionId === sessionId && record?.workspaceId === workspaceId ? record : null
 
     useEffect(() => {
       return sessionPicker.subscribeArchivedFilter(ctx.slots, () => {
@@ -216,36 +225,56 @@ function apply(ctx) {
       })
     }, [])
 
-    const load = useCallback(async (selection = {}, quiet = false) => {
+    const load = useCallback(async (inputs = {}) => {
       const current = ++seq.current
-      if (!quiet) { clearTimeout(refreshTimer.current); setBusy(true); setError('') }
+      setBudgetStatus('loading')
+      setError('')
       try {
-        const next = await request('state', { sessionId, ...selection })
+        const next = await request('state', inputs)
         if (current !== seq.current) return undefined
         setData(next)
-        if (!selection.draft) {
+        setBudgetStatus(next.budget ? 'ready' : 'unavailable')
+        if (!inputs.draft) {
           setSavedPolicy(next.policy || { disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [] })
           setDraft(next.policy || { disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [] })
         }
         return true
       } catch (err) {
-        if (current === seq.current) setError(err.message || String(err))
+        if (current === seq.current) {
+          setError(err.message || String(err))
+          setBudgetStatus('unavailable')
+        }
         return current === seq.current ? false : undefined
-      } finally { if (current === seq.current && !quiet) setBusy(false) }
-    }, [sessionId])
+      }
+    }, [])
 
     useEffect(() => { load() }, [load])
+    useEffect(() => {
+      if (recordSelection.sessionId && !sessionId) dispatchRecordSelection({ type: 'select' })
+    }, [recordSelection.sessionId, sessionId])
+    useEffect(() => {
+      setRecord(null)
+      if (!sessionId) return
+      const controller = new AbortController()
+      request('actual', { sessionId, workspaceId }, controller.signal).then(({ actual }) => {
+        if (!controller.signal.aborted) setRecord({ sessionId, workspaceId, actual })
+      }).catch(() => {
+        if (!controller.signal.aborted) setRecord({ sessionId, workspaceId, failed: true })
+      })
+      return () => controller.abort()
+    }, [sessionId, workspaceId, recordRevision])
     useEffect(() => {
       if (!data || typeof data.toolRegistryRevision !== 'number') return
       let active = true
       let checking = false
       const checkRegistry = async () => {
-        if (checking || busy || refreshing) return
+        if (checking || busy || refreshing || budgetStatus === 'loading') return
         checking = true
+        const current = seq.current
         try {
           const latest = await request('catalog-revision')
-          if (!active || latest.revision === data.toolRegistryRevision) return
-          await load({ presetId: data.presetId, workspaceId: data.workspaceId, ...(draft ? { draft } : {}) }, true)
+          if (!active || current !== seq.current || latest.revision === data.toolRegistryRevision) return
+          await load({ presetId, workspaceId, ...(presetId === data.presetId && draft ? { draft } : {}) })
         } catch {
           // Keep the last usable catalog when the lightweight revision check is unavailable.
         } finally {
@@ -254,7 +283,7 @@ function apply(ctx) {
       }
       const interval = setInterval(checkRegistry, 3000)
       return () => { active = false; clearInterval(interval) }
-    }, [data?.toolRegistryRevision, data?.presetId, data?.workspaceId, draft, busy, refreshing, load])
+    }, [data?.toolRegistryRevision, data?.presetId, presetId, workspaceId, draft, busy, refreshing, budgetStatus, load])
     useEffect(() => {
       let active = true
       request('plugin-version').then(local => checkMarketUpdate(local.source, local.version).then(result => result || local))
@@ -264,23 +293,18 @@ function apply(ctx) {
     useEffect(() => () => {
       seq.current++; searchSeq.current++; refreshGeneration.current++
       updateController.current?.abort()
-      clearTimeout(debounce.current); clearTimeout(refreshTimer.current); clearTimeout(feedbackTimer.current)
+      clearTimeout(debounce.current); clearTimeout(feedbackTimer.current)
     }, [])
-
-    const refresh = useCallback((selection = {}, value = draft) => {
-      clearTimeout(refreshTimer.current)
-      refreshTimer.current = setTimeout(() => load({ ...selection, ...(value ? { draft: value } : {}) }, true), 180)
-    }, [draft, load])
 
     async function refreshInventory() {
       if (!data || refreshing || busy) return
-      clearTimeout(refreshTimer.current)
       clearTimeout(feedbackTimer.current)
       const generation = ++refreshGeneration.current
       setRefreshing(true)
       setRefreshStatus('正在刷新能力清单…')
       setError('')
-      const succeeded = await load({ presetId: data.presetId, workspaceId: data.workspaceId, ...(draft ? { draft } : {}) }, true)
+      setRecordRevision(value => value + 1)
+      const succeeded = await load({ presetId, workspaceId, ...(presetId === data.presetId && draft ? { draft } : {}) })
       let versionCheck = '插件版本检查暂不可用'
       try {
         const localVersion = await request('plugin-version')
@@ -378,17 +402,16 @@ function apply(ctx) {
       })
       const list = isTool ? 'tools' : 'skills'
       setData(previous => previous && ({ ...previous, [list]: previous[list].map(row => row.name === id ? { ...row, enabled: !enabledNow } : row) }))
-      refresh({ presetId: data?.presetId, workspaceId: data?.workspaceId }, nextDraft)
+      load({ presetId, workspaceId, draft: nextDraft })
     }
 
     async function save() {
       if (!draft || !data) return
       setBusy(true); setError(''); setNotice('')
       try {
-        clearTimeout(refreshTimer.current)
-        await request('save', { presetId: data.presetId, workspaceId: data.workspaceId, draft, sessionId })
+        await request('save', { presetId, workspaceId, draft })
         setNotice('配置已保存')
-        await load({ presetId: data.presetId, workspaceId: data.workspaceId })
+        await load({ presetId, workspaceId })
       } catch (err) { setError(err.message || String(err)) }
       finally { setBusy(false) }
     }
@@ -425,30 +448,29 @@ function apply(ctx) {
     const activeToolGroup = toolGroup ?? (data.tools.some(row => row.group === 'builtin' && !row.fixed) ? 'builtin'
       : ['unknown', 'plugin', 'mcp'].find(group => data.tools.some(row => row.group === group)) ?? 'builtin')
     const toolTab = data.tools.filter(row => row.group === activeToolGroup)
-    const skillTab = (data.skills || []).filter(row => row.group === skillGroup)
+    const supportsSkills = data.supportsSkills === true
+    const activeSkillGroup = !supportsSkills && skillGroup === 'discover' ? 'global' : skillGroup
+    const skillTab = (data.skills || []).filter(row => row.group === activeSkillGroup)
     const tools = toolTab.filter(row => matches(row, toolQuery, toolStatus))
     const skills = skillTab.filter(row => matches(row, skillQuery, skillStatus))
-    const supportsSkills = data.supportsSkills === true
-    const visibleBudget = showActual && data.actual ? data.actual.budget : data.budget
+    const displayedActual = showActual ? currentRecord?.actual : undefined
+    const budgetReady = budgetStatus === 'ready'
+    const visibleBudget = showActual ? displayedActual?.budget : budgetReady ? data.budget : undefined
     const breakdown = budgetRows(visibleBudget)
     const n = value => Number(value || 0).toLocaleString('zh-CN')
     const labelGroup = value => ({ builtin: '内置工具', plugin: '插件工具', mcp: 'MCP 工具', unknown: '其他来源', global: '全局技能', workspace: '工作区技能' })[value] || value || '其他'
     const delta = value => `${value > 0 ? '+' : ''}${n(value)}`
-    const tokenSum = keys => (visibleBudget?.breakdown || []).reduce((total, row) => total + (keys.includes(row.key) ? row.tokens : 0), 0)
-    const actualCounts = visibleBudget?.categoryCounts
-    const hasRunCodeBreakdown = (visibleBudget?.breakdown || []).some(row => row.key === 'run-code' && row.tokens > 0)
-    const actualCategoryCounts = actualCounts ? {
-      tool: Math.max(0, Number(actualCounts.tool || 0) - (actualCounts.runCode == null && hasRunCodeBreakdown ? 1 : 0)),
-      mcp: Number(actualCounts.mcp || 0),
-      skill: Number(actualCounts.skill || 0),
-      runCode: Number(actualCounts.runCode ?? Number(hasRunCodeBreakdown)),
-    } : hasRunCodeBreakdown ? { tool: 0, mcp: 0, skill: 0, runCode: 1 } : undefined
-    const categoryCounts = actualCategoryCounts || data.budget?.categoryCounts || { tool: 0, mcp: 0, skill: 0, runCode: 0 }
-    const actualCategoryCountsMissing = showActual && data.actual && (!actualCategoryCounts ||
-      Number(actualCategoryCounts.tool || 0) + Number(actualCategoryCounts.mcp || 0)
-        + Number(actualCategoryCounts.skill || 0) + Number(actualCategoryCounts.runCode || 0) === 0)
-      && (visibleBudget?.count > 0)
-    const countLabel = key => actualCategoryCountsMissing ? '—' : n(categoryCounts[key])
+    const tokenSum = keys => (data.budget?.breakdown || []).reduce((total, row) => total + (keys.includes(row.key) ? row.tokens : 0), 0)
+    const categoryCounts = data.budget?.categoryCounts || {}
+    const countLabel = key => data.budget?.unresolvedCategories?.includes(key)
+      ? (categoryCounts[key] ? `${n(categoryCounts[key])} 项已确认` : '待确认')
+      : `${n(categoryCounts[key])} 项`
+    const actualCounts = displayedActual?.budget?.categoryCounts
+    const hasRunCode = displayedActual?.budget?.breakdown?.some(row => row.key === 'run-code')
+    const actualCountText = actualCounts && (Object.values(actualCounts).some(Boolean) || !displayedActual.budget.count)
+      ? `工具 ${n(Math.max(0, actualCounts.tool - Number(actualCounts.runCode == null && !!hasRunCode)))} · MCP 工具 ${n(actualCounts.mcp)} · 技能 ${n(actualCounts.skill)}${actualCounts.runCode || hasRunCode ? ' · run_code 入口 1' : ''}`
+      : hasRunCode ? 'run_code 入口 1' : ''
+    const budgetMessage = budgetStatus === 'loading' ? '正在更新首请求预算…' : '当前预算不可用'
     const fee = value => new Intl.NumberFormat('zh-CN', { style: 'decimal', minimumFractionDigits: 2, maximumFractionDigits: 4, signDisplay: 'exceptZero' }).format(value)
     const fees = data.pricing?.minimum == null ? data.pricing?.status || '暂无适用费率'
       : h('span', { className: 'dcm-fees' },
@@ -470,22 +492,38 @@ function apply(ctx) {
       }
       search(value, source)
     }
+
+    function selectBudget(nextPreset, nextWorkspace, nextDraft) {
+      setSelection({ presetId: nextPreset, workspaceId: nextWorkspace })
+      load({ presetId: nextPreset, workspaceId: nextWorkspace, ...(nextDraft ? { draft: nextDraft } : {}) })
+    }
+
+    function selectWorkspace(nextWorkspace) {
+      const nextOptions = sessionPicker.options(sessions, archivedSessionIds, archivedFilter, t, workspaces, nextWorkspace)
+      dispatchRecordSelection({ type: 'select', sessionId: nextOptions.some(row => row.id === sessionId) ? sessionId : null })
+      selectBudget(presetId, nextWorkspace, presetId === data.presetId && changed ? draft : undefined)
+    }
+
     const heading = h('header', { className: 'dcm-head' },
         h('div', { className: 'dcm-heading-main' },
           h('h1', null, 'Agent 能力管理'),
           h('div', { className: 'dcm-controls' },
           h('label', null, 'Agent 预设',
             h('select', {
-              value: data.presetId || '',
-              onChange: e => load({ presetId: e.target.value, workspaceId: data.workspaceId }),
+              value: presetId, disabled: busy,
+              onChange: e => selectBudget(e.target.value, workspaceId),
             }, ...(data.presets || []).map(p => h('option', {
               key: p.id, value: p.id, disabled: p.available === false,
             }, `${p.name}${p.available === false ? `（不可用：${p.reason || '无法加载'}）` : ''}`)))),
           h('label', null, '预算工作区',
             h('select', {
-              value: data.workspaceId || '',
-              onChange: e => load({ presetId: data.presetId, workspaceId: e.target.value, ...(changed ? { draft } : {}) }),
-            }, h('option', { value: '' }, '无工作区'), ...(data.workspaces || []).map(w => h('option', { key: w.id, value: w.id }, w.name)))))),
+              value: workspaceId, disabled: busy,
+              onChange: e => selectWorkspace(e.target.value),
+            }, h('option', { value: '' }, '无工作区'), ...(data.workspaces || []).map(w => h('option', { key: w.id, value: w.id }, w.name)))),
+          h('label', null, '核对会话', h('select', {
+            'aria-label': '核对首请求的会话', value: sessionId || '',
+            onChange: event => dispatchRecordSelection({ type: 'select', sessionId: event.target.value }),
+          }, h('option', { value: '' }, '选择会话核对'), ...sessionOptions.map(row => h('option', { key: row.id, value: row.id }, row.label)))))),
         h('div', { className: 'dcm-heading-tools' },
           h('a', { className: 'dcm-repository', href: 'https://github.com/crocketc/dsh-capability-manager', target: '_blank', rel: 'noreferrer', title: '打开 Agent 能力管理 GitHub 仓库', 'aria-label': '打开 Agent 能力管理 GitHub 仓库' },
             h('svg', { viewBox: '0 0 24 24', 'aria-hidden': true }, h('path', { fill: 'currentColor', d: 'M12 .5C5.65.5.5 5.75.5 12.23c0 5.18 3.3 9.57 7.88 11.12.58.11.79-.26.79-.57v-2.17c-3.2.71-3.87-1.39-3.87-1.39-.53-1.36-1.28-1.72-1.28-1.72-1.05-.74.08-.73.08-.73 1.16.08 1.77 1.22 1.77 1.22 1.03 1.8 2.7 1.28 3.36.98.1-.76.4-1.28.73-1.57-2.55-.3-5.23-1.3-5.23-5.8 0-1.28.45-2.32 1.2-3.14-.12-.3-.52-1.49.11-3.1 0 0 .98-.32 3.2 1.2a10.85 10.85 0 0 1 5.82 0c2.22-1.52 3.2-1.2 3.2-1.2.63 1.61.23 2.8.12 3.1.75.82 1.2 1.86 1.2 3.14 0 4.51-2.69 5.5-5.26 5.79.41.36.78 1.06.78 2.14v3.18c0 .31.21.69.8.57A11.74 11.74 0 0 0 23.5 12.23C23.5 5.75 18.35.5 12 .5z' }))),
@@ -503,51 +541,49 @@ function apply(ctx) {
           disabled: refreshing || busy, onClick: refreshInventory,
           title: '刷新能力清单', 'aria-label': '刷新能力清单',
         }, h('span', { 'aria-hidden': true }, '↻')),
-        h('button', { className: 'dcm-primary', disabled: !changed || busy || refreshing, onClick: save }, busy ? '处理中…' : '保存预设'))))
+        h('button', { className: 'dcm-primary', disabled: !changed || !budgetReady || busy || refreshing, onClick: save }, busy ? '处理中…' : '保存预设'))))
 
-    const displayedActual = showActual && data.actual
-    const detailRows = [
+    const detailRows = visibleBudget ? [
       ...breakdown.filter(row => !['base-system', 'automatic'].includes(row.key)),
       { key: 'capability', label: 'Agent 能力小计', tokens: visibleBudget.capability, emphasis: true },
       ...breakdown.filter(row => ['base-system', 'automatic'].includes(row.key)),
       { key: 'total', label: '初始注入总量', tokens: visibleBudget.total, emphasis: true, total: true },
-    ]
+    ] : []
     const splitAt = Math.ceil(detailRows.length / 2)
     const detailFont = `${Math.max(9, 12 - Math.max(0, detailRows.length - 8) * 0.35)}px`
     const summary = h('section', { className: 'dcm-summary' },
       h('article', { className: 'dcm-card' },
         h('div', { className: 'dcm-card-title' },
           title('整体统计', '月度费用按每月 1,500 次模型请求、未命中缓存的输入费率估算。'),
-          h('span', null, `计价模型 ${data.pricing?.model || '—'} · DSH 默认`)),
-        h('div', { className: 'dcm-metrics' },
-          metric('工具', `${countLabel('tool')} 项`, `≈ ${n(tokenSum(['builtin-tools', 'plugin-tools', 'unknown-tools', 'ptc-builtin-tools', 'ptc-plugin-tools', 'ptc-unknown-tools', 'run-code']))} tok${!actualCategoryCountsMissing && categoryCounts.runCode > 0 ? ` · run_code 入口 ${n(categoryCounts.runCode)} 项` : ''}`),
-          metric('MCP 工具', `${countLabel('mcp')} 项`, `≈ ${n(tokenSum(['mcp-tools', 'ptc-mcp-tools']))} tok`),
-          metric('技能', `${countLabel('skill')} 项`, `≈ ${n(tokenSum(['skill-catalog', 'workspace-skill-catalog']))} tok`),
+          budgetReady && h('span', null, `计价模型 ${data.pricing?.model || '—'} · DSH 默认`)),
+        budgetReady ? h('div', { className: 'dcm-metrics' },
+          metric('工具', countLabel('tool'), `≈ ${n(tokenSum(['builtin-tools', 'plugin-tools', 'unknown-tools', 'ptc-builtin-tools', 'ptc-plugin-tools', 'ptc-unknown-tools', 'run-code']))} tok${categoryCounts.runCode > 0 ? ` · run_code 入口 ${n(categoryCounts.runCode)} 项` : ''}`),
+          metric('MCP 工具', countLabel('mcp'), `≈ ${n(tokenSum(['mcp-tools', 'ptc-mcp-tools']))} tok`),
+          metric('技能', countLabel('skill'), `≈ ${n(tokenSum(['skill-catalog', 'workspace-skill-catalog']))} tok`),
           h('div', { className: 'dcm-metric dcm-agent-summary' },
             h('small', null, 'Agent 能力小计'),
-            h('strong', null, `${n(visibleBudget?.capability)} tok`),
+            h('strong', null, `${n(data.budget.capability)} tok`),
             h('small', null, `${delta(data.budget.capability - data.savedBudget.capability)} tok 较已保存`),
-            h('strong', { className: 'dcm-summary-total' }, `初始注入总量 ${n(visibleBudget?.total)} tok`)),
-          metric('月度输入费用变化', fees, '较已保存 · 每月 1,500 次请求'))),
+            h('strong', { className: 'dcm-summary-total' }, `初始注入总量 ${n(data.budget.total)} tok`)),
+          metric('月度输入费用变化', fees, '较已保存 · 每月 1,500 次请求')) : empty(budgetMessage)),
       h('article', { className: 'dcm-card dcm-injection' },
         h('div', { className: 'dcm-card-title' },
-          title(displayedActual ? '首请求注入明细 · 实际' : '首请求注入明细 · 估算', '分项 token 按插件统计范围内的注入内容估算，技能按目录条目计量。预算排除用户消息、会话历史和工作区指令。服务商报告输入量按服务商口径计量整次请求，范围更大，两个数值可能不同，不应相加。'),
-          sessionOptions.length > 0 && h('select', {
-            'aria-label': '核对首请求的会话', value: sessionId || '',
-            onChange: event => dispatchRecordSelection({ type: 'select', sessionId: event.target.value }),
-          }, h('option', { value: '' }, '选择会话核对'), ...sessionOptions.map(row => h('option', { key: row.id, value: row.id }, row.label))),
-          data.actual && h('button', { className: 'dcm-button', onClick: () => dispatchRecordSelection({ type: 'toggle-view' }) }, displayedActual ? '查看预算' : '查看实际')),
-        data.actual && h('small', { className: 'dcm-caption' }, [
-          data.actual.workspaceName ?? data.workspaces.find(row => row.id === data.actual.workspaceId)?.name ?? data.actual.workspaceId,
-          [data.actual.provider, data.actual.model].filter(Boolean).join(' / '),
-          data.actual.inputTokens == null ? '' : `服务商报告输入 ${n(data.actual.inputTokens)} tok`,
+          title(showActual ? '首请求注入明细 · 实际' : '首请求注入明细 · 估算', '分项 token 按插件统计范围内的注入内容估算，技能按目录条目计量。预算排除用户消息、会话历史和工作区指令。服务商报告输入量按服务商口径计量整次请求，范围更大，两个数值可能不同，不应相加。'),
+          h('button', { type: 'button', className: 'dcm-button', onClick: () => dispatchRecordSelection({ type: 'toggle-view' }) }, showActual ? '查看预算' : '查看实际')),
+        displayedActual && h('small', { className: 'dcm-caption' }, [
+          displayedActual.workspaceName ?? data.workspaces.find(row => row.id === displayedActual.workspaceId)?.name ?? displayedActual.workspaceId,
+          [displayedActual.provider, displayedActual.model].filter(Boolean).join(' / '),
+          displayedActual.inputTokens == null ? '' : `服务商报告输入 ${n(displayedActual.inputTokens)} tok`,
+          actualCountText,
         ].filter(Boolean).join(' · ')),
-        h('div', { className: 'dcm-bar', 'aria-hidden': true }, ...breakdown.filter(row => row.tokens).map(row => h('i', {
+        visibleBudget && h('div', { className: 'dcm-bar', 'aria-hidden': true }, ...breakdown.filter(row => row.tokens).map(row => h('i', {
           key: row.key, title: `${row.label} ${n(row.tokens)} tok`, style: { background: row.color, flexGrow: row.tokens },
         }))),
-        h('div', { className: 'dcm-breakdown' },
+        visibleBudget ? h('div', { className: 'dcm-breakdown' },
           detailColumn(detailRows.slice(0, splitAt)),
-          detailColumn(detailRows.slice(splitAt)))))
+          detailColumn(detailRows.slice(splitAt))) : empty(showActual
+          ? currentRecord?.failed ? '无法读取实际记录' : sessionId && !currentRecord ? '正在读取实际记录…' : '暂无实际记录'
+          : budgetMessage)))
 
     const toolGroups = ['builtin', 'plugin', 'mcp', ...(data.tools.some(row => row.group === 'unknown') ? ['unknown'] : [])]
     const toolPanel = h('section', { className: 'dcm-card dcm-list' }, h('div', { className: 'dcm-listhead' }, h('h2', null, '工具'),
@@ -556,13 +592,11 @@ function apply(ctx) {
       h('div', { className: 'dcm-filter' }, h('input', { type: 'search', value: toolQuery, placeholder: '搜索名称、说明或来源', onChange: e => setToolQuery(e.target.value), 'aria-label': '搜索工具' }), statusFilter(toolStatus, setToolStatus)),
       h('div', { className: 'dcm-scroll', role: 'region', 'aria-label': '工具列表' }, tools.length ? tools.map(row => itemRow(row, 'tool')) : empty('没有符合条件的工具')))
 
-    const skillContent = !supportsSkills
-      ? h('div', { className: 'dcm-scroll', role: 'region', 'aria-label': '技能列表' }, empty('该 Agent 预设不支持添加或注入技能'))
-      : skillGroup === 'discover' ? h('div', { className: 'dcm-discover' }, h('div', { className: 'dcm-filter' }, h('select', { value: skillSource, onChange: e => { setSkillSource(e.target.value); setDiscoveryError(''); searchDiscovery(discoverQuery, e.target.value) }, 'aria-label': '发现技能来源' }, h('option', { value: 'skills.sh' }, 'skills.sh'), h('option', { value: 'github' }, 'GitHub 仓库')), h('input', { type: 'search', value: discoverQuery, placeholder: skillSource === 'github' ? 'owner/repo 或公开 GitHub 仓库 URL' : '搜索技能关键词', onChange: e => { setDiscoverQuery(e.target.value); searchDiscovery(e.target.value) }, 'aria-label': skillSource === 'github' ? '输入 GitHub 仓库' : '搜索技能关键词' })), discoveryFeedback, h('div', { className: 'dcm-target' }, h('span', null, '导入到'), h('select', { value: target, onChange: e => setTarget(e.target.value) }, h('option', { value: 'global' }, 'DSH 全局技能'), h('option', { value: 'workspace', disabled: !data.workspaceId }, '当前工作区技能'))), h('div', { className: 'dcm-scroll' }, searching ? empty('正在搜索…') : results.length ? results.map(row => h('div', { className: 'dcm-row', key: row.id }, h('div', { className: 'dcm-row-info' }, h('strong', null, row.name), h('small', null, row.description || ''), h('small', null, `${row.source || skillSource} · ${row.repository || ''}${row.path ? `/${row.path}` : ''}`)), h('button', { className: 'dcm-button', disabled: busy, onClick: () => importSkill(row) }, '导入'))) : empty(skillSource === 'github' ? '输入公开 GitHub 仓库查看可导入技能' : '输入关键词搜索技能目录')))
+    const skillContent = activeSkillGroup === 'discover' ? h('div', { className: 'dcm-discover' }, h('div', { className: 'dcm-filter' }, h('select', { value: skillSource, onChange: e => { setSkillSource(e.target.value); setDiscoveryError(''); searchDiscovery(discoverQuery, e.target.value) }, 'aria-label': '发现技能来源' }, h('option', { value: 'skills.sh' }, 'skills.sh'), h('option', { value: 'github' }, 'GitHub 仓库')), h('input', { type: 'search', value: discoverQuery, placeholder: skillSource === 'github' ? 'owner/repo 或公开 GitHub 仓库 URL' : '搜索技能关键词', onChange: e => { setDiscoverQuery(e.target.value); searchDiscovery(e.target.value) }, 'aria-label': skillSource === 'github' ? '输入 GitHub 仓库' : '搜索技能关键词' })), discoveryFeedback, h('div', { className: 'dcm-target' }, h('span', null, '导入到'), h('select', { value: target, onChange: e => setTarget(e.target.value) }, h('option', { value: 'global' }, 'DSH 全局技能'), h('option', { value: 'workspace', disabled: !workspaceId }, '当前工作区技能'))), h('div', { className: 'dcm-scroll' }, searching ? empty('正在搜索…') : results.length ? results.map(row => h('div', { className: 'dcm-row', key: row.id }, h('div', { className: 'dcm-row-info' }, h('strong', null, row.name), h('small', null, row.description || ''), h('small', null, `${row.source || skillSource} · ${row.repository || ''}${row.path ? `/${row.path}` : ''}`)), h('button', { className: 'dcm-button', disabled: busy || !budgetReady, onClick: () => importSkill(row) }, '导入'))) : empty(skillSource === 'github' ? '输入公开 GitHub 仓库查看可导入技能' : '输入关键词搜索技能目录')))
         : h(React.Fragment, null, h('div', { className: 'dcm-filter' }, h('input', { type: 'search', value: skillQuery, placeholder: '搜索名称、说明或来源', onChange: e => setSkillQuery(e.target.value), 'aria-label': '搜索技能' }), statusFilter(skillStatus, setSkillStatus)), h('div', { className: 'dcm-scroll', role: 'region', 'aria-label': '技能列表' }, skills.length ? skills.map(row => itemRow(row, 'skill')) : empty('没有符合条件的技能')))
     const skillPanel = h('section', { className: 'dcm-card dcm-list' }, h('div', { className: 'dcm-listhead' }, h('h2', null, '技能'),
-      supportsSkills && tabs([['global', '全局技能'], ['workspace', '工作区技能'], ['discover', '发现技能']], skillGroup, setSkillGroup),
-      h('span', null, supportsSkills ? `${skillTab.filter(x => x.enabled).length} / ${skillTab.length} 已启用` : '0 项')),
+      tabs([['global', '全局技能'], ['workspace', '工作区技能'], ...(supportsSkills ? [['discover', '发现技能']] : [])], activeSkillGroup, setSkillGroup),
+      h('span', null, `${skillTab.filter(x => x.enabled).length} / ${skillTab.length} 已启用`)),
       skillContent)
 
     return h('main', { className: 'dcm' }, h(Style), heading, error ? h('div', { className: 'dcm-error', role: 'alert' }, error) : null, notice ? h('div', { className: 'dcm-notice', role: 'status' }, notice) : null,
@@ -596,7 +630,7 @@ function apply(ctx) {
     function itemRow(row, kind) {
       const toolStatus = kind === 'tool'
         ? `${labelGroup(row.group)} · 提供者 ${row.provider || '来源未知'} · ${row.loaded ? '已加载' : '未加载'} · ${row.requestState === 'conditional' ? '由请求条件决定' : row.requestable ? '预计进入首请求' : '当前不进入首请求'}`
-        : undefined
+        : row.reason
       return h('div', { className: 'dcm-row', key: `${kind}:${row.name}` },
         h('div', { className: 'dcm-row-info' },
           h('div', { className: 'dcm-row-title' }, h('strong', { title: row.name }, row.name), row.source ? h('small', { className: 'dcm-source', title: row.source }, row.source) : null),
@@ -605,7 +639,7 @@ function apply(ctx) {
         h('span', { className: 'dcm-tokens' }, `≈${n(row.tokens)} tok`),
         row.fixed ? h('span', { className: 'dcm-fixed' }, '始终启用')
           : kind === 'tool' && row.available === false ? h('span', { className: 'dcm-fixed', title: row.reason }, row.conditional ? '由会话决定' : row.defaultEnabled ? '默认声明' : '默认未声明')
-            : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy, title: row.reason, onClick: () => toggle(kind, row) }, h('span')))
+            : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy || data.presetId !== presetId || data.workspaceId !== workspaceId, title: row.reason, onClick: () => toggle(kind, row) }, h('span')))
     }
   }
 
