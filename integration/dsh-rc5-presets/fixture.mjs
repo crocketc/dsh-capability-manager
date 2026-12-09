@@ -79,7 +79,7 @@ try {
   export const name = 'fixture-tools'
   export const inject = ['tools']
   export function apply(ctx) {
-    for (const name of ['fixture_enabled', 'fixture_disabled']) {
+    for (const name of ['fixture_enabled', 'fixture_disabled', 'fixture_conditional']) {
       ctx.tools.register({
         name,
         description: 'Deterministic rc.5 preset fixture tool.',
@@ -89,7 +89,8 @@ try {
           globalThis.__dshPresetFixtureCalls.push(name)
           return { ok: true }
         },
-      })
+      }, name === 'fixture_conditional' ? { when: ({ agent, modelSelection }) =>
+        !!agent.session.header.cwd && modelSelection.provider === 'fixture' } : undefined)
     }
   }
   `, 'utf8')
@@ -247,7 +248,11 @@ try {
   const meta = readPluginMeta('@crocketc/dsh-capability-manager', new URL('../../package.json', import.meta.url).href)
   assert.equal(meta?.description?.zh, '按 Agent 预设管理工具与技能开关，查看新会话首个模型请求的上下文占用。')
   assert.match(meta.description.en, /first model request/)
-  ctx = await boot('fixture', config, [...basePatch, ...webPatch, ...transportOnly, ...presets, ...windowsOverlay], undefined, pathToFileURL(here + '/').href)
+  const freshAgentSettings = [
+    { id: 'agent-default-model', config: { provider: 'fixture', model: 'fixture' } },
+    { id: 'agent-team', config: { defaultEnabled: true } },
+  ]
+  ctx = await boot('fixture', config, [...basePatch, ...webPatch, ...transportOnly, ...presets, ...windowsOverlay, ...freshAgentSettings], undefined, pathToFileURL(here + '/').href)
   disposeAdapter = ctx.llm.registerAdapter(['fixture'], new FixtureAdapter())
   assert.ok(ctx.agentPresets, 'the rc.5 preset registry plugin is mounted')
   const presetRows = await ctx.agentPresets.list()
@@ -283,6 +288,17 @@ try {
       } })
       assert.deepEqual(savedState.policy.disabledTools, disabledTools)
       assert.deepEqual(savedState.policy.disabledSkills, disabledSkills)
+      if (disabledSkills.length) {
+        const locked = await post({ action: 'save', presetId, workspaceId, draft: {
+          disabledTools: [...disabledTools, 'skill'], enabledTools: [], disabledSkills: [], enabledSkills: [],
+        } })
+        assert.deepEqual(locked.policy.disabledSkills, disabledSkills)
+        assert.deepEqual(locked.budget.skillNames, [])
+        const restored = await post({ action: 'save', presetId, workspaceId, draft: { ...locked.policy, disabledTools } })
+        assert.deepEqual(restored.policy.disabledSkills, disabledSkills)
+        assert.ok(restored.budget.skillNames.includes('fixture-global'), 'loader restoration restores the catalog')
+        assert.ok(!restored.budget.skillNames.includes('fixture-project'))
+      }
       const nativePreview = await post({ action: 'state', presetId, workspaceId })
       const previewNames = [...nativePreview.budget.toolNames].sort()
       const sessionId = `session-${randomUUID()}`
@@ -477,7 +493,7 @@ try {
     assert.deepEqual(enabled.policy.enabledTools, disabledTools)
     const handle = await ctx.agents.create({
       sessionId: `session-${randomUUID()}`,
-      meta: { cwd: workspace, agentPreset: 'standard' },
+      meta: { cwd: ctx.workingDirectory.defaultDirectory, agentPreset: 'standard' },
       agentOptions: { provider: 'fixture', model: 'fixture' },
       setup: async scope => { await ctx.agentPresets.mount(scope, 'standard') },
     })
@@ -489,6 +505,8 @@ try {
     const requests = capturedRequests.slice(start).filter(isAgentRequest)
     assert.equal(requests.length, 1)
     assert.ok(disabledTools.every(name => requests[0].tools.some(tool => tool.name === name)))
+    assert.deepEqual(requests[0].tools.map(tool => tool.name).sort(), [...enabled.budget.toolNames].sort(),
+      'a budget taken before creating a session with no workspace matches the first request')
     const signal = new AbortController().signal
     const toolSet = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal })
     try {

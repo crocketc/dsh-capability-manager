@@ -34,6 +34,12 @@ export function isWorkspaceSkill(skill) {
   return skill.source?.startsWith('project-') === true
 }
 
+export function isSkillLoader(tool) {
+  const output = tool?.output?.schema
+  return tool?.name === 'skill' && output?.required?.includes('provider') === true
+    && output.required.includes('content') && output.properties?.resourceBase !== undefined
+}
+
 export function readDefinitions(api, scope) {
   if (typeof api.definitions === 'function') return [...api.definitions(scope)]
   const root = api.selectRoot(scope)
@@ -161,7 +167,7 @@ function initialSkillCatalog(lines) {
   ].join('\n')
 }
 
-export async function inspectPreset(ctx, scope, cwd, model, windowsSettings) {
+export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, presetId) {
   const api = ctx.tools
   const legacy = typeof api.definitions === 'function'
   const defaults = readDefinitions(api, scope)
@@ -169,11 +175,19 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings) {
   const windowsGate = hasWindowsGate(api, defaults)
   const conditionalNames = new Set()
   const excludedNames = new Set()
+  const known = fields => new Proxy(Object.freeze(fields), {
+    get(target, key) {
+      if (Object.hasOwn(target, key)) return target[key]
+      throw new Error('Condition requires live Agent state')
+    },
+  })
   const activation = {
+    agent: known({ session: known({ header: known({ cwd, agentPreset: presetId }), requestHeader: () => undefined }) }),
     modelSelection: model,
     signal: new AbortController().signal,
-    get agent() { throw new Error('A budget has no live Agent') },
   }
+  // rc.5 persists the Team service's default on fresh root Agent startup.
+  const teamDefault = ctx.get?.('agentTeams')?.defaultEnabled
   for (const tool of defaults) {
     const registration = registrations?.get(tool.name)
     if (!registration?.when) continue
@@ -182,7 +196,12 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings) {
     try {
       if (!await registration.when(activation)) excludedNames.add(tool.name)
     } catch {
-      conditionalNames.add(tool.name)
+      if (typeof teamDefault === 'boolean' && /^team_task_(create|get|list|update)$/.test(tool.name)) {
+        if (!teamDefault) excludedNames.add(tool.name)
+      } else if (tool.name === 'exit_plan_mode' && tool.description?.startsWith('Use only in plan mode.')) {
+        // A fresh session has neither pending plan activation nor a plan event.
+        excludedNames.add(tool.name)
+      } else conditionalNames.add(tool.name)
     }
   }
   const editableNames = new Set(defaults.filter(tool => canManageTool(tool, registrations?.get(tool.name), windowsGate)).map(tool => tool.name))
@@ -197,7 +216,7 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings) {
   const ptc = !!ptcSection || typeof root.renderSdk === 'function'
   const runCode = ptc ? (legacy ? root.describe(defaults).schemas : api.getAll(scope).map(projected))
     .find(tool => tool.name === 'run_code') : undefined
-  const supportsSkills = defaults.some(tool => tool.name === 'skill')
+  const supportsSkills = defaults.some(isSkillLoader)
   const skills = await ctx.skills.list({ scope, cwd })
   return { legacy, defaults, requestableNames, editableNames, conditionalNames, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
 }
@@ -278,11 +297,11 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
   const fragments = sdkText ? declarations(sdkText, groups) : []
   const sdkTools = [...new Set(fragments.map(fragment => fragment.name))]
   const schemas = ptc ? (runCode ? [runCode] : []) : assembly.tools
-  const skillInRequest = ptc ? sdkTools.includes('skill') : schemas.some(schema => schema.name === 'skill')
+  const skillInRequest = isSkillLoader(selected.get('skill'))
+    && (ptc ? sdkTools.includes('skill') : schemas.some(schema => schema.name === 'skill'))
   const skillRows = skills.map(skill => {
     const workspace = isWorkspaceSkill(skill)
     const modelInvocable = skill.invocation?.modelInvocable !== false
-    const editable = modelInvocable && nativeNames.has('skill') && !effectiveConditionalNames.has('skill')
     const available = modelInvocable && skillInRequest
     const reason = available ? undefined : !modelInvocable
       ? (skill.invocation?.userInvocable ? '此技能仅支持手动调用' : '此技能不支持模型调用')
@@ -290,7 +309,7 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
     const line = available ? skillLine(skill) : ''
     return {
       name: skill.name, description: skill.description, group: workspace ? 'workspace' : 'global',
-      source: skill.source, workspace, available, editable, reason,
+      source: skill.source, workspace, available, reason,
       defaultEnabled: available && !policy.importedSkills.includes(skill.name), enabled: available && skillEnabled(policy, skill.name),
       tokens: line ? estimateTextTokens(line) : 0, line,
     }

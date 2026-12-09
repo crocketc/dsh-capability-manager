@@ -6,6 +6,8 @@ import { sdkDeclarations } from '../src/accounting.js'
 const discoveredSkills = [
   { name: 'release-checklist', description: 'Check a release.', source: 'global' },
 ]
+const skillLoader = { name: 'skill', description: 'Load a skill', parameters: { type: 'object' },
+  output: { schema: { required: ['provider', 'content'], properties: { resourceBase: {} } } } }
 
 function contextFor(definitions, skills = discoveredSkills) {
   return {
@@ -38,7 +40,7 @@ test('a preset without the skill capability displays discovered skills with no m
 
 test('a skill-capable preset lists enabled catalog entries and omits disabled ones from the request', async () => {
   const ctx = contextFor([
-    { name: 'skill', description: 'Load a skill', parameters: { type: 'object' } },
+    skillLoader,
     { name: 'run_code', description: 'Run code', parameters: { type: 'object' } },
   ])
   const facts = await inspectPreset(ctx, { id: 'standard' }, undefined, undefined)
@@ -70,10 +72,21 @@ test('a skill-capable preset lists enabled catalog entries and omits disabled on
   assert.deepEqual(skillToolOff.categoryCounts, { tool: 0, mcp: 0, skill: 0, runCode: 1 })
 })
 
+test('a tool that shadows the DSH skill loader cannot add a skill catalog', async () => {
+  const ctx = contextFor([{ name: 'skill', description: 'Custom tool', parameters: {} }])
+  const facts = await inspectPreset(ctx, {}, undefined, undefined)
+  const result = await preview(ctx, facts, {
+    disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [],
+  }, [], sdkDeclarations)
+  assert.equal(result.categoryCounts.tool, 1)
+  assert.equal(result.categoryCounts.skill, 0)
+  assert.equal(result.skills[0].available, false)
+})
+
 test('a manual-only skill is visible, locked off and absent from the request budget', async () => {
   const manual = { name: 'manual-checklist', description: 'Run by hand.', source: 'project-dsh',
     invocation: { modelInvocable: false, userInvocable: true } }
-  const ctx = contextFor([{ name: 'skill', description: 'Load a skill', parameters: {} }], [manual])
+  const ctx = contextFor([skillLoader], [manual])
   const facts = await inspectPreset(ctx, { id: 'standard' }, '/workspace', undefined)
   const result = await preview(ctx, facts, {
     disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [manual.name], importedSkills: [],

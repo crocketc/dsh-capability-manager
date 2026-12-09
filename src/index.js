@@ -4,8 +4,8 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import manifest from '../package.json' with { type: 'json' }
-import { openPolicyStore, skillEnabled } from './policy.js'
-import { applyScopedToolVisibility, applySkillCatalogVisibility, canManageTool, hasWindowsGate, inspectPreset, isWorkspaceSkill, preview, readDefinitions, textOf } from './host.js'
+import { openPolicyStore, skillEnabled, toolEnabled } from './policy.js'
+import { applyScopedToolVisibility, applySkillCatalogVisibility, canManageTool, hasWindowsGate, inspectPreset, isSkillLoader, isWorkspaceSkill, preview, readDefinitions, textOf } from './host.js'
 import { quoteMonthly } from './pricing.js'
 import { formatBudget, readInitial, sdkDeclarations } from './accounting.js'
 import { importSkill, searchSkills } from './discovery.js'
@@ -42,7 +42,7 @@ function validatedPolicy(draft, saved, tools, skills) {
         draft[field].some(value => typeof value !== 'string' || !value || value.length > 256)) {
       throw makeError('无效的能力清单')
     }
-    const editable = new Set(rows.filter(row => (row.editable ?? row.available) && !row.fixed).map(row => row.name))
+    const editable = new Set(rows.filter(row => row.available && !row.fixed).map(row => row.name))
     clean[field] = [...new Set([...saved[field].filter(value => !editable.has(value)), ...draft[field].filter(value => editable.has(value))])]
   }
   return { ...clean, importedSkills: saved.importedSkills }
@@ -67,6 +67,7 @@ export async function apply(ctx) {
   })
   const removeSkillGuard = ctx.tools.guard?.(execution => {
     if (!execution.agent || execution.name !== 'skill' || typeof execution.arguments?.name !== 'string') return
+    if (!isSkillLoader(ctx.tools.executable?.('skill', execution.agent, execution.toolSet))) return
     const policy = policies.get(execution.agent)
     if (policy && !skillEnabled(policy, execution.arguments.name)) return '此技能的模型调用已关闭'
   })
@@ -127,8 +128,8 @@ export async function apply(ctx) {
     const result = await next()
     if (scope && signal && policies.has(scope)) {
       const skill = ctx.tools.get?.('skill', scope)
-      const supportsSkills = toolSet?.view(scope)?.has('skill')
-        ?? (toolStep && Boolean(skill && toolStep.declares(skill)))
+      const supportsSkills = toolSet ? isSkillLoader(toolSet.view(scope).get('skill'))
+        : toolStep && isSkillLoader(skill) && toolStep.declares(skill)
       if (supportsSkills !== undefined) assembledSkills.set(scope, { signal, supportsSkills })
     }
     if (scope && policies.has(scope) && !collected.has(scope) && !firstSystemSections.has(scope)) {
@@ -230,11 +231,11 @@ export async function apply(ctx) {
     const preset = presets.find(row => row.id === presetId)
     if (body.presetId && !preset) throw makeError('所选 Agent 预设不存在')
     const policy = store.get(presetId)
-    const actual = await reviewRecord(body.sessionId, workspaceId, allWorkspaces)
-    const shell = { presets, presetId, workspaces, workspaceId, policy, toolRegistryRevision, actual }
+    const actual = reviewRecord(body.sessionId, workspaceId, allWorkspaces)
+    const shell = { presets, presetId, workspaces, workspaceId, policy, toolRegistryRevision }
     if (!preset?.available) {
       if (save) throw makeError(preset?.reason ?? '当前没有可用的 Agent 预设')
-      return { ...shell, tools: [], skills: [], budget: null, savedBudget: null,
+      return { ...shell, actual: await actual, tools: [], skills: [], budget: null, savedBudget: null,
         supportsSkills: false, pricing: { status: '默认模型不可用' } }
     }
 
@@ -248,16 +249,23 @@ export async function apply(ctx) {
       } catch (error) {
         if (error.code !== 'ENOENT') ctx.logger.debug(`Windows MCP settings: ${String(error)}`)
       }
-      const cwd = workspace?.path ?? ctx.workingDirectory?.defaultDirectory
-      const facts = await inspectPreset(ctx, scope, cwd, model, windowsSettings)
+      const cwd = workspace?.path ?? (ctx.get?.('sessionController') ? process.cwd() : ctx.workingDirectory?.defaultDirectory)
+      const facts = await inspectPreset(ctx, scope, cwd, model, windowsSettings, presetId)
       const managerPolicy = await resolveToolManagerPolicy(ctx, scope, presetId, facts.defaults, home)
       facts.toolManagerPolicy = managerPolicy
       const sources = await resolveToolSources(ctx, scope, facts.defaults)
       const buildPreview = previewPolicy => preview(ctx, facts, previewPolicy, [], sdkDeclarations, sources)
       const baseline = await buildPreview(policy)
-      const draft = body.draft ? validatedPolicy(body.draft, policy, baseline.tools, baseline.skills) : policy
+      let draft = policy
+      let current = baseline
+      if (body.draft) {
+        const toolDraft = validatedPolicy(body.draft, policy, baseline.tools, [])
+        const skillRows = toolEnabled(toolDraft, 'skill', true) !== toolEnabled(policy, 'skill', true)
+          ? (await buildPreview(toolDraft)).skills : baseline.skills
+        draft = validatedPolicy(body.draft, policy, baseline.tools, skillRows)
+        current = await buildPreview(draft)
+      }
       if (save && !body.draft) throw makeError('缺少待保存的预设开关')
-      const current = body.draft ? await buildPreview(draft) : baseline
       if (save) await store.save(presetId, draft)
       const budget = previewBudget(current)
       const savedBudget = save ? budget : previewBudget(baseline)
@@ -269,7 +277,7 @@ export async function apply(ctx) {
         pricing = { status: '无法读取默认模型' }
       }
 
-      return { ...shell, policy: save ? store.get(presetId) : policy, tools: current.tools, skills: current.skills,
+      return { ...shell, actual: await actual, policy: save ? store.get(presetId) : policy, tools: current.tools, skills: current.skills,
         supportsSkills: current.supportsSkills,
         budget, savedBudget, pricing }
     })

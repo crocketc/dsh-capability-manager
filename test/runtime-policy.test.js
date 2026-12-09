@@ -21,7 +21,8 @@ async function runtime(t, { preset = 'standard', supportsSkills = false, disable
   let masked = new Set()
   const agent = { ctx: { tools: { restrict({ deny }) { masked = new Set(deny); return () => masked.clear() } } } }
   const other = { ctx: {} }
-  const inherited = [{ name: 'global-tool' }, ...(supportsSkills ? [{ name: 'skill' }] : [])]
+  const skillLoader = { name: 'skill', output: { schema: { required: ['provider', 'content'], properties: { resourceBase: {} } } } }
+  const inherited = [{ name: 'global-tool' }, ...(supportsSkills ? [skillLoader] : [])]
   const own = [{ name: 'local-tool' }]
   const tools = {
     guard(handler) { guard = handler; return () => { guard = undefined } },

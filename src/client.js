@@ -217,7 +217,8 @@ function apply(ctx) {
     const activeSession = sessionPicker.currentSidebarSessionId(sessions)
     const sessionId = sessionPicker.selectedSessionId(recordSelection.sessionId, activeSession, sessionOptions)
     const showActual = recordSelection.showActual
-    const currentRecord = record?.sessionId === sessionId && record?.workspaceId === workspaceId ? record : null
+    const currentRecord = record?.sessionId === sessionId && record?.workspaceId === workspaceId
+      && record?.revision === recordRevision ? record : null
 
     useEffect(() => {
       return sessionPicker.subscribeArchivedFilter(ctx.slots, () => {
@@ -257,9 +258,9 @@ function apply(ctx) {
       if (!sessionId) return
       const controller = new AbortController()
       request('actual', { sessionId, workspaceId }, controller.signal).then(({ actual }) => {
-        if (!controller.signal.aborted) setRecord({ sessionId, workspaceId, actual })
+        if (!controller.signal.aborted) setRecord({ sessionId, workspaceId, revision: recordRevision, actual })
       }).catch(() => {
-        if (!controller.signal.aborted) setRecord({ sessionId, workspaceId, failed: true })
+        if (!controller.signal.aborted) setRecord({ sessionId, workspaceId, revision: recordRevision, failed: true })
       })
       return () => controller.abort()
     }, [sessionId, workspaceId, recordRevision])
