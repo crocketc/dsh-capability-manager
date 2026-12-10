@@ -277,12 +277,12 @@ test('the captured first request keeps its source after the registered tool chan
   assert.equal(state.actual.budget.toolRows[0].provider, '@acme/context-tools')
 })
 
-test('the selected catalog rejects conflicting owners and accepts a static declaration from an active package', async t => {
+test('a new preset scope replaces cached source evidence when the composition changes', async t => {
   const compositions = { standard: [
     { moduleName: '@acme/context-tools', baseUrl: 'file:///profile/preset.yml', useHostBase: true },
     { moduleName: '@acme/overlap', baseUrl: 'file:///profile/preset.yml', useHostBase: true },
   ] }
-  const { post, handlers } = await runtime(t, {
+  const { post, scopes } = await runtime(t, {
     packages: [
       { name: '@acme/context-tools', moduleName: '@acme/context-tools', files: {
         'src/index.js': "const definition = { name: 'observe', description: 'Observe context', parameters: {} }; export function apply(ctx) { ctx.tools.register(definition) }",
@@ -306,7 +306,7 @@ test('the selected catalog rejects conflicting owners and accepts a static decla
   assert.deepEqual([observe.group, observe.provider, observe.sourceEvidence], ['unknown', '来源未知', 'unknown'])
 
   compositions.standard.pop()
-  handlers.get('tools/change')()
+  scopes.set('standard', { id: 'standard' })
   const afterUnload = await (await post({ action: 'state', presetId: 'standard' })).json()
   const singleOwner = afterUnload.tools.find(tool => tool.name === 'observe')
   assert.deepEqual([singleOwner.group, singleOwner.provider, singleOwner.sourceEvidence],
@@ -333,6 +333,31 @@ test('a global package needs a live loader entry before it can provide source ev
   const after = await (await post({ action: 'state', presetId: 'standard' })).json()
   assert.deepEqual([after.tools.find(tool => tool.name === 'observe').group,
     after.tools.find(tool => tool.name === 'observe').provider], ['unknown', '来源未知'])
+})
+
+test('independent registration functions can reuse a local tool alias', async t => {
+  const pkg = { name: 'fixture-search', moduleName: 'fixture-search', files: {
+    'index.js': `
+      function mountGlob(ctx) {
+        const tool = { name: 'glob', parameters: {} };
+        ctx.tools.register(tool);
+      }
+      function mountGrep(ctx) {
+        const tool = { name: 'grep', parameters: {} };
+        ctx.tools.register(tool);
+      }
+    `,
+  } }
+  const { post } = await runtime(t, {
+    packages: [pkg],
+    plugins: [{ moduleName: pkg.moduleName, enabled: true, fiberPhase: 'active' }],
+    presetTools: { standard: ['glob', 'grep'].map(name => ({ name, parameters: {} })) },
+  })
+  const { budget } = await (await post({ action: 'state', presetId: 'standard' })).json()
+  const rows = budget.toolRows.filter(({ name }) => name === 'glob' || name === 'grep')
+  assert.deepEqual(rows.map(({ name, provider }) => [name, provider]), [
+    ['glob', 'fixture-search'], ['grep', 'fixture-search'],
+  ])
 })
 
 test('the budget resolves the effective same-name definition and manual refresh reloads package evidence', async t => {

@@ -5,7 +5,8 @@ export async function activeModuleEntries(ctx, scope, presetId) {
     // rc.5 accepts a joined Agent context here, while acquireScope returns a
     // standing scope key. Use its retained preset inventory for budget reads.
     if (!compositions.length && presetId) {
-      compositions = (await ctx.agentPresets?.inspectCompositions?.() ?? []).filter(row => row.id === presetId)
+      const current = (await ctx.agentPresets?.inspectCompositions?.() ?? []).findLast(row => row.id === presetId)
+      if (current) compositions = [current]
     }
     for (const composition of compositions) {
       for (const module of composition.modules ?? []) entries.push(module)

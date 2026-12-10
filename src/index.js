@@ -157,7 +157,8 @@ export async function apply(ctx) {
     if (dispose) dispose()
   })
   ctx.on('system-prompt/assemble', async (_presentation, { scope, signal, toolSet, toolStep }, next) => {
-    const trackRequest = scope && signal && policies.has(scope) && !collected.has(scope) && !firstRequestAssembly.has(scope)
+    const trackRequest = scope && signal && policies.has(scope) && !collected.has(scope)
+      && !firstRequestAssembly.has(scope) && !scope.session?.requestHeader?.()
     const definitions = trackRequest && (toolSet?.view(scope).values()
       ?? readDefinitions(ctx.tools, scope).filter(tool => toolStep?.declares(tool)))
     const result = await next()
@@ -204,6 +205,7 @@ export async function apply(ctx) {
       }
       return
     }
+    if (!firstRequestAssembly.has(agent)) return
     const task = recordFirstRequest(agent, session)
     recording.set(session.id, task)
     void task.catch(error => ctx.logger.warn(`Agent capability record: ${String(error)}`))

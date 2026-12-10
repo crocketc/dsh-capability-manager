@@ -11,6 +11,7 @@ const excludedDirectories = new Set(['.git', '.github', 'coverage', 'docs', 'exa
 const maxFiles = 1200
 const maxFileBytes = 1024 * 1024
 const maxTotalBytes = 16 * 1024 * 1024
+const indexVersion = 5
 const unknown = { group: 'unknown', provider: '来源未知', evidence: 'unknown' }
 
 function decodeString(raw) {
@@ -89,31 +90,39 @@ function tokensOf(source) {
 function matchingBrace(tokens, start) {
   let depth = 0
   for (let index = start; index < tokens.length; index++) {
+    if (tokens[index].kind !== 'punctuation') continue
     if (tokens[index].value === '{') depth++
     else if (tokens[index].value === '}' && --depth === 0) return index
   }
   return -1
 }
 
-function staticToolName(tokens, open) {
+function staticToolName(tokens, open, constants) {
   const close = matchingBrace(tokens, open)
   if (close < 0) return undefined
   let depth = 1
+  let expressions = 0
   const names = []
   let hasParameters = false
   for (let index = open + 1; index < close; index++) {
     const token = tokens[index]
-    if (token.value === '{') depth++
-    else if (token.value === '}') depth--
-    if (depth !== 1) continue
+    if (token.kind === 'punctuation') {
+      if (token.value === '{') depth++
+      else if (token.value === '}') depth--
+      else if (['(', '['].includes(token.value)) expressions++
+      else if ([')', ']'].includes(token.value)) expressions--
+    }
+    if (depth !== 1 || expressions !== 0) continue
     const key = token.value
-    if (key === '...' || token.value === '[') return undefined
+    if (key === '...') return undefined
     if ((key === 'name' || key === 'parameters') && tokens[index + 1]?.value === ':') {
       if (key === 'parameters') hasParameters = true
       if (key === 'name') {
         const value = tokens[index + 2]
-        if (value?.kind !== 'string' || typeof value.value !== 'string' || value.value === '') return undefined
-        names.push(value.value)
+        const name = value?.kind === 'identifier' ? constants.get(value.value)
+          : value?.kind === 'string' ? value.value : undefined
+        if (!name || ![',', '}'].includes(tokens[index + 3]?.value)) return undefined
+        names.push(name)
       }
     }
   }
@@ -125,29 +134,38 @@ function staticToolNames(source) {
   if (!tokens) return undefined
   const names = new Set()
   const aliases = new Map()
-  const ambiguousAliases = new Set()
-  const aliasOccurrences = new Map()
+  const blocks = []
+  const blockStack = [-1]
+  for (const [index, token] of tokens.entries()) {
+    blocks.push(blockStack.at(-1))
+    if (token.kind !== 'punctuation') continue
+    if (token.value === '{') blockStack.push(index)
+    if (token.value === '}') blockStack.pop()
+  }
+  const constants = new Map()
+  const declared = new Set()
+  for (let index = 0; index < tokens.length - 4; index++) {
+    const [keyword, identifier, equals, value, end] = tokens.slice(index, index + 5)
+    if (!['const', 'let', 'var'].includes(keyword.value) || identifier.kind !== 'identifier') continue
+    if (declared.has(identifier.value)) {
+      constants.delete(identifier.value)
+    } else if (keyword.value === 'const' && equals.value === '=' && value.kind === 'string' && end.value === ';') {
+      constants.set(identifier.value, value.value)
+    }
+    declared.add(identifier.value)
+  }
 
   for (let index = 0; index < tokens.length - 3; index++) {
     if (!['const', 'let', 'var'].includes(tokens[index].value)
       || tokens[index + 1]?.kind !== 'identifier' || tokens[index + 2]?.value !== '=') continue
-    const alias = tokens[index + 1].value
+    const alias = `${blocks[index]}:${tokens[index + 1].value}`
     let initializer = index + 3
     if (tokens[initializer]?.value === '(' && tokens[initializer + 1]?.value === 'defineTool'
       && tokens[initializer + 2]?.value === '(') initializer += 3
     else if (tokens[initializer]?.value === 'defineTool' && tokens[initializer + 1]?.value === '(') initializer += 2
-    const name = tokens[initializer]?.value === '{' ? staticToolName(tokens, initializer) : undefined
-    if (!name) continue
-    if (aliases.has(alias)) ambiguousAliases.add(alias)
-    aliases.set(alias, name)
-  }
-
-  for (let index = 0; index < tokens.length; index++) {
-    if (tokens[index].kind === 'identifier' && aliases.has(tokens[index].value)) {
-      const positions = aliasOccurrences.get(tokens[index].value) ?? []
-      positions.push(index)
-      aliasOccurrences.set(tokens[index].value, positions)
-    }
+    const name = tokens[index].value === 'const' && tokens[initializer]?.value === '{'
+      ? staticToolName(tokens, initializer, constants) : undefined
+    aliases.set(alias, name && !aliases.has(alias) ? { name, index } : undefined)
   }
 
   for (let index = 0; index < tokens.length - 3; index++) {
@@ -155,7 +173,7 @@ function staticToolNames(source) {
     let argument = index + 4
     if (tokens[argument]?.value === 'defineTool' && tokens[argument + 1]?.value === '(') argument += 2
     if (tokens[argument]?.value !== '{') continue
-    const name = staticToolName(tokens, argument)
+    const name = staticToolName(tokens, argument, constants)
     if (name) names.add(name)
     continue
   }
@@ -163,10 +181,14 @@ function staticToolNames(source) {
   for (let index = 0; index < tokens.length - 4; index++) {
     if (tokens[index].value !== 'tools' || tokens[index + 1].value !== '.' || tokens[index + 2].value !== 'register' || tokens[index + 3].value !== '(') continue
     const alias = tokens[index + 4]
-    if (alias?.kind !== 'identifier' || tokens[index + 5]?.value !== ')' || ambiguousAliases.has(alias.value)) continue
-    if (aliasOccurrences.get(alias.value)?.length !== 2) continue
-    const name = aliases.get(alias.value)
-    if (name) names.add(name)
+    if (alias?.kind !== 'identifier' || tokens[index + 5]?.value !== ')') continue
+    for (let block = blocks[index]; block !== undefined; block = blocks[block]) {
+      const key = `${block}:${alias.value}`
+      if (!aliases.has(key)) continue
+      const declaration = aliases.get(key)
+      if (declaration && declaration.index < index) names.add(declaration.name)
+      break
+    }
   }
   return names
 }
@@ -196,7 +218,9 @@ async function codeFiles(root, indexDir, force) {
   const runtime = (await stat(lib).catch(() => undefined))?.isDirectory() ? lib : root
   await visit(runtime, 0)
   const names = new Map()
-  if (!complete) return names
+  const registrationFiles = []
+  const scan = { names, registrationFiles }
+  if (!complete) return scan
   const file = indexDir && join(indexDir, createHash('sha256').update(root).digest('hex') + '.json')
   const fingerprint = JSON.stringify(await Promise.all([...files, join(root, 'package.json')].map(async path => {
     const info = await stat(path).catch(() => undefined)
@@ -205,7 +229,9 @@ async function codeFiles(root, indexDir, force) {
   if (file && !force) {
     try {
       const saved = JSON.parse(await readFile(file, 'utf8'))
-      if (saved.version === 1 && saved.fingerprint === fingerprint) return new Map(saved.names)
+      if (saved.version === indexVersion && saved.fingerprint === fingerprint && Array.isArray(saved.registrationFiles)) {
+        return { names: new Map(saved.names), registrationFiles: saved.registrationFiles }
+      }
     } catch {}
   }
   for (const path of files) {
@@ -217,6 +243,7 @@ async function codeFiles(root, indexDir, force) {
       bytes += size
       if (size > maxFileBytes || bytes > maxTotalBytes) { complete = false; break }
     } catch { complete = false; break }
+    if (/\btools\s*\.\s*register\s*\(/.test(content)) registrationFiles.push(path)
     const found = staticToolNames(content)
     if (!found) continue
     for (const name of found) {
@@ -225,12 +252,12 @@ async function codeFiles(root, indexDir, force) {
       names.set(name, paths)
     }
   }
-  if (!complete) return new Map()
+  if (!complete) return { names: new Map(), registrationFiles: [] }
   if (file) {
     const temporary = file + '.' + randomUUID() + '.tmp'
     try {
       await mkdir(indexDir, { recursive: true })
-      await writeFile(temporary, JSON.stringify({ version: 1, fingerprint, names: [...names] }))
+      await writeFile(temporary, JSON.stringify({ version: indexVersion, fingerprint, names: [...names], registrationFiles }))
       await rename(temporary, file)
     } catch {
       // A read-only or unavailable index directory should not block the host.
@@ -238,7 +265,7 @@ async function codeFiles(root, indexDir, force) {
       await rm(temporary, { force: true }).catch(() => {})
     }
   }
-  return names
+  return scan
 }
 
 async function packageForModule(ctx, entry) {
@@ -298,14 +325,23 @@ export async function resolveToolSources(ctx, scope, definitions, { entries, ind
   let bundles = []
   try { bundles = await ctx.pluginManager?.listBundles?.() ?? [] } catch {}
   const candidates = new Map()
+  const activePackages = []
   for (const { identity, scan } of packages.values()) {
-    for (const [name, files] of scan) {
+    const bundle = bundles.find(row => row.name === identity.name)
+    if (bundle?.availability === 'profile' && bundle.installed === false) continue
+    activePackages.push({ identity, files: scan.registrationFiles, bundle })
+    for (const [name, files] of scan.names) {
       if (!result.has(name)) continue
-      const bundle = bundles.find(row => row.name === identity.name)
-      if (bundle?.availability === 'profile' && bundle.installed === false) continue
       const rows = candidates.get(name) ?? []
       rows.push({ identity, files, bundle })
       candidates.set(name, rows)
+    }
+  }
+  const sourceFiles = new Map()
+  async function matchesEvidence(owner, evidence) {
+    for (const file of owner.files) {
+      if (!sourceFiles.has(file)) sourceFiles.set(file, readFile(file, 'utf8').catch(() => ''))
+      if ((await sourceFiles.get(file)).includes(evidence)) return owner
     }
   }
   await Promise.all(definitions.map(async definition => {
@@ -319,16 +355,23 @@ export async function resolveToolSources(ctx, scope, definitions, { entries, ind
       result.set(name, { group: 'mcp', provider: server, evidence: 'mcp-bridge' })
       return
     }
-    if (!owners) return
-    const requireMatch = owners.length > 1 || !!server
-    const matches = requireMatch ? (await Promise.all(owners.map(async owner => {
+    if (!owners && server) return
+    const requireMatch = owners?.length !== 1 || !!server
+    let matches = owners ?? []
+    let evidence = 'package-declaration'
+    if (requireMatch) {
       const handler = typeof definition.execute === 'function' && Function.prototype.toString.call(definition.execute)
-      if (!handler) return undefined
-      for (const file of owner.files) {
-        const content = await readFile(file, 'utf8').catch(() => '')
-        if (content.includes(handler)) return owner
-      }
-    }))).filter(Boolean) : owners
+      // defineTool wraps every handler in the same validator. Its authored
+      // description can still tie a factory registration to an active package.
+      const wrapped = handler && handler.includes('return userExecute(args, exec)')
+      const description = definition.description?.trim()
+      const matchText = handler && !wrapped && (owners || handler.length >= 80) ? handler
+        : description?.length >= 40 ? description : undefined
+      evidence = matchText === handler ? 'registered-handler' : 'registered-description'
+      matches = matchText
+        ? (await Promise.all((owners ?? activePackages).map(owner => matchesEvidence(owner, matchText)))).filter(Boolean)
+        : []
+    }
     if (matches.length !== 1) {
       result.set(name, unknown)
       return
@@ -339,7 +382,7 @@ export async function resolveToolSources(ctx, scope, definitions, { entries, ind
       ?.replace(/^git\+/, '').replace(/\.git$/, '') === 'https://github.com/deepseek-ai/deepseek-harness'
     const group = bundle?.availability === 'installation' || (official && identity.name.startsWith('@deepseek-ai/dsh-'))
       ? 'builtin' : 'plugin'
-    result.set(name, { group, provider: identity.name, evidence: requireMatch ? 'registered-handler' : 'package-declaration' })
+    result.set(name, { group, provider: identity.name, evidence })
   }))
   if (ptc) result.set('run_code', { group: 'builtin', provider: '@deepseek-ai/dsh-tool-executor-ptc', evidence: 'executor-transport' })
   return result
