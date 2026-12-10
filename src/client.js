@@ -201,6 +201,8 @@ function apply(ctx) {
     const [target, setTarget] = useState('global')
     const [searching, setSearching] = useState(false)
     const seq = useRef(0)
+    const background = useRef(null)
+    const warmed = useRef(new Map())
     const debounce = useRef(null)
     const feedbackTimer = useRef(null)
     const refreshGeneration = useRef(0)
@@ -226,20 +228,67 @@ function apply(ctx) {
       })
     }, [])
 
-    const load = useCallback(async (inputs = {}) => {
+    const load = useCallback(async (inputs = {}, warm = false) => {
       const current = ++seq.current
+      const key = (preset, workspace) => JSON.stringify([preset, workspace])
+      const scope = key(inputs.presetId, inputs.workspaceId ?? '')
+      if (inputs.refresh) {
+        warmed.current.clear()
+        if (background.current) background.current.reusable = false
+      }
       setBudgetStatus('loading')
       setError('')
       try {
-        const next = await request('state', inputs)
+        let next
+        const compatible = !inputs.refresh && !inputs.draft
+        const running = compatible && background.current?.reusable && background.current.scope === scope
+          ? background.current : null
+        const prepared = compatible && warmed.current.get(scope)
+        warmed.current.delete(scope)
+        if (prepared) {
+          const revision = await request('catalog-revision').catch(() => ({}))
+          if (prepared.toolRegistryRevision === revision.revision) next = prepared
+        }
+        if (!next && warm && compatible) {
+          const { snapshot } = await request('snapshot', inputs).catch(() => ({}))
+          if (current !== seq.current) return undefined
+          if (snapshot) setData(snapshot)
+        }
         if (current !== seq.current) return undefined
-        setData(next)
+        next ??= await (running?.promise ?? request('state', inputs))
+        if (current !== seq.current) return undefined
+        setData(previous => !next.budget && previous?.budget && previous.presetId === next.presetId &&
+          previous.workspaceId === next.workspaceId ? previous : next)
         setBudgetStatus(next.budget ? 'ready' : 'unavailable')
-        if (!inputs.draft) {
+        if (!inputs.draft && next.budget) {
           setSavedPolicy(next.policy || { disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [] })
           setDraft(next.policy || { disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [] })
         }
-        return true
+        if (warm && next.budget) {
+          // Give the foreground render a frame before starting another preset.
+          requestAnimationFrame(() => requestAnimationFrame(async () => {
+            await background.current?.promise.catch(() => {})
+            for (const preset of next.presets) {
+              if (current !== seq.current) break
+              if (!preset.available || preset.id === next.presetId) continue
+              const candidate = key(preset.id, next.workspaceId)
+              const previous = warmed.current.get(candidate)
+              if (previous?.toolRegistryRevision === next.toolRegistryRevision) continue
+              const promise = request('state', { presetId: preset.id, workspaceId: next.workspaceId })
+              const job = { scope: candidate, promise, reusable: true }
+              background.current = job
+              try {
+                const result = await promise
+                if (result.budget && current === seq.current) warmed.current.set(candidate, result)
+              } catch {
+                // A failed prewarm leaves the last successful snapshot on disk.
+              } finally {
+                if (background.current === job) background.current = null
+              }
+            }
+          }))
+        }
+        return !!next.budget
       } catch (err) {
         if (current === seq.current) {
           setError(err.message || String(err))
@@ -249,7 +298,7 @@ function apply(ctx) {
       }
     }, [])
 
-    useEffect(() => { load() }, [load])
+    useEffect(() => { load({}, true) }, [load])
     useEffect(() => {
       if (recordSelection.sessionId && !sessionId) dispatchRecordSelection({ type: 'select' })
     }, [recordSelection.sessionId, sessionId])
@@ -269,13 +318,14 @@ function apply(ctx) {
       let active = true
       let checking = false
       const checkRegistry = async () => {
-        if (checking || busy || refreshing || budgetStatus === 'loading') return
+        if (checking || busy || refreshing || background.current || budgetStatus !== 'ready') return
         checking = true
         const current = seq.current
         try {
           const latest = await request('catalog-revision')
           if (!active || current !== seq.current || latest.revision === data.toolRegistryRevision) return
-          await load({ presetId, workspaceId, ...(presetId === data.presetId && draft ? { draft } : {}) })
+          await load({ presetId, workspaceId, ...(presetId === data.presetId && draft &&
+            JSON.stringify(draft) !== JSON.stringify(savedPolicy) ? { draft } : {}) })
         } catch {
           // Keep the last usable catalog when the lightweight revision check is unavailable.
         } finally {
@@ -284,7 +334,7 @@ function apply(ctx) {
       }
       const interval = setInterval(checkRegistry, 3000)
       return () => { active = false; clearInterval(interval) }
-    }, [data?.toolRegistryRevision, data?.presetId, presetId, workspaceId, draft, busy, refreshing, budgetStatus, load])
+    }, [data?.toolRegistryRevision, data?.presetId, presetId, workspaceId, draft, savedPolicy, busy, refreshing, budgetStatus, load])
     useEffect(() => {
       let active = true
       request('plugin-version').then(local => checkMarketUpdate(local.source, local.version).then(result => result || local))
@@ -305,7 +355,8 @@ function apply(ctx) {
       setRefreshStatus('正在刷新能力清单…')
       setError('')
       setRecordRevision(value => value + 1)
-      const succeeded = await load({ presetId, workspaceId, refresh: true, ...(presetId === data.presetId && draft ? { draft } : {}) })
+      const succeeded = await load({ presetId, workspaceId, refresh: true,
+        ...(presetId === data.presetId && draft && JSON.stringify(draft) !== JSON.stringify(savedPolicy) ? { draft } : {}) })
       let versionCheck = '插件版本检查暂不可用'
       try {
         const localVersion = await request('plugin-version')
@@ -456,7 +507,9 @@ function apply(ctx) {
     const skills = skillTab.filter(row => matches(row, skillQuery, skillStatus))
     const displayedActual = showActual ? currentRecord?.actual : undefined
     const budgetReady = budgetStatus === 'ready'
-    const visibleBudget = showActual ? displayedActual?.budget : budgetReady ? data.budget : undefined
+    const sameScope = data.presetId === presetId && data.workspaceId === workspaceId
+    const budgetVisible = sameScope && !!data.budget
+    const visibleBudget = showActual ? displayedActual?.budget : budgetVisible ? data.budget : undefined
     const breakdown = budgetRows(visibleBudget)
     const n = value => Number(value || 0).toLocaleString('zh-CN')
     const labelGroup = value => ({ builtin: '内置工具', plugin: '插件工具', mcp: 'MCP 工具', unknown: '其他来源', global: '全局技能', workspace: '工作区技能' })[value] || value || '其他'
@@ -496,7 +549,7 @@ function apply(ctx) {
 
     function selectBudget(nextPreset, nextWorkspace, nextDraft) {
       setSelection({ presetId: nextPreset, workspaceId: nextWorkspace })
-      load({ presetId: nextPreset, workspaceId: nextWorkspace, ...(nextDraft ? { draft: nextDraft } : {}) })
+      load({ presetId: nextPreset, workspaceId: nextWorkspace, ...(nextDraft ? { draft: nextDraft } : {}) }, true)
     }
 
     function selectWorkspace(nextWorkspace) {
@@ -556,8 +609,8 @@ function apply(ctx) {
       h('article', { className: 'dcm-card' },
         h('div', { className: 'dcm-card-title' },
           title('整体统计', '月度费用按每月 1,500 次模型请求、未命中缓存的输入费率估算。'),
-          budgetReady && h('span', null, `计价模型 ${data.pricing?.model || '—'} · DSH 默认`)),
-        budgetReady ? h('div', { className: 'dcm-metrics' },
+          budgetVisible && h('span', null, `计价模型 ${data.pricing?.model || '—'} · DSH 默认`)),
+        budgetVisible ? h('div', { className: 'dcm-metrics' },
           metric('工具', countLabel('tool'), `≈ ${n(tokenSum(['builtin-tools', 'plugin-tools', 'unknown-tools', 'ptc-builtin-tools', 'ptc-plugin-tools', 'ptc-unknown-tools', 'run-code']))} tok${categoryCounts.runCode > 0 ? ` · run_code 入口 ${n(categoryCounts.runCode)} 项` : ''}`),
           metric('MCP 工具', countLabel('mcp'), `≈ ${n(tokenSum(['mcp-tools', 'ptc-mcp-tools']))} tok`),
           metric('技能', countLabel('skill'), `≈ ${n(tokenSum(['skill-catalog', 'workspace-skill-catalog']))} tok`),
@@ -601,7 +654,9 @@ function apply(ctx) {
       skillContent)
 
     return h('main', { className: 'dcm' }, h(Style), heading, error ? h('div', { className: 'dcm-error', role: 'alert' }, error) : null, notice ? h('div', { className: 'dcm-notice', role: 'status' }, notice) : null,
-      h('div', { className: 'dcm-dashboard' }, summary, toolPanel, skillPanel))
+      !budgetReady && budgetVisible && h('p', { className: 'dcm-snapshot-status dcm-muted', role: 'status' },
+        budgetStatus === 'loading' ? '正在更新预算，暂显示上次结果' : '预算更新失败，仍显示上次结果'),
+      sameScope ? h('div', { className: 'dcm-dashboard' }, summary, toolPanel, skillPanel) : empty(budgetMessage))
 
     function metric(label, value, detail) {
       return h('article', { className: 'dcm-metric', key: label }, h('small', null, label), h('strong', null, value), h('small', null, detail))
@@ -640,7 +695,7 @@ function apply(ctx) {
         h('span', { className: 'dcm-tokens' }, `≈${n(row.tokens)} tok`),
         row.fixed ? h('span', { className: 'dcm-fixed' }, '始终启用')
           : kind === 'tool' && row.available === false ? h('span', { className: 'dcm-fixed', title: row.reason }, row.conditional ? '由会话决定' : row.defaultEnabled ? '默认声明' : '默认未声明')
-            : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy || data.presetId !== presetId || data.workspaceId !== workspaceId, title: row.reason, onClick: () => toggle(kind, row) }, h('span')))
+            : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy || !budgetReady || !sameScope, title: row.reason, onClick: () => toggle(kind, row) }, h('span')))
     }
   }
 

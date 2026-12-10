@@ -13,6 +13,7 @@ import { formatGitHubComparison } from './plugin-update.js'
 import { resolveToolSources, sourceForDefinition } from './tool-sources.js'
 import { activeManager, resolveToolManagerPolicy } from './tool-manager-policy.js'
 import { activeModuleEntries } from './active-modules.js'
+import { budgetSnapshots } from './budget-snapshots.js'
 
 export const name = 'dsh-capability-manager'
 export const inject = ['connection', 'loader', 'agentPresets', 'agents', 'workspaceRegistry', 'skills', 'tools', 'systemPrompt', 'agentDefaultModel', 'llm', 'pluginManager', 'workingDirectory']
@@ -51,6 +52,9 @@ function validatedPolicy(draft, saved, tools, skills) {
 
 export async function apply(ctx) {
   const home = globalHome()
+  const profileDir = ctx.get?.('profileContext')?.dir
+  const snapshots = budgetSnapshots(profileDir && join(profileDir, 'capability-manager-budget-snapshots'),
+    error => ctx.logger.debug(`预算快照: ${String(error)}`))
   const store = await openPolicyStore(join(home, 'dsh-capability-manager.json'))
   const policies = new WeakMap()
   const assembledSkills = new WeakMap()
@@ -320,7 +324,10 @@ export async function apply(ctx) {
         current = await buildPreview(draft)
       }
       if (save && !body.draft) throw makeError('缺少待保存的预设开关')
-      if (save) await store.save(presetId, draft)
+      if (save) {
+        await store.save(presetId, draft)
+        toolRegistryRevision++
+      }
       const budget = previewBudget(current)
       const savedBudget = save ? budget : previewBudget(baseline)
       let pricing
@@ -396,7 +403,21 @@ export async function apply(ctx) {
       if (!body || typeof body !== 'object') throw makeError('无效的请求数据')
       if (body.action === 'catalog-revision') return Response.json({ revision: toolRegistryRevision })
       if (body.action === 'actual') return Response.json({ actual: await reviewRecord(body.sessionId, body.workspaceId) })
-      if (body.action === 'state' || body.action === 'save') return Response.json(await state(body, body.action === 'save'))
+      if (body.action === 'snapshot') {
+        const presetId = body.presetId || ctx.agentPresets.defaultId
+        const workspaceId = body.workspaceId ?? ''
+        const workspaceExists = workspaceId === '' || ctx.workspaceRegistry.list().some(row => row.id === workspaceId)
+        return Response.json({ snapshot: workspaceExists && typeof presetId === 'string' && typeof workspaceId === 'string'
+          ? await snapshots.read(presetId, workspaceId) : null })
+      }
+      if (body.action === 'state' || body.action === 'save') {
+        const saving = body.action === 'save'
+        const result = await state(body, saving)
+        if ((saving || !body.draft) && JSON.stringify(result.policy) === JSON.stringify(store.get(result.presetId))) {
+          await snapshots.write(result)
+        }
+        return Response.json(result)
+      }
       if (body.action === 'plugin-version') return Response.json(await pluginVersion())
       if (body.action === 'search') return Response.json({ results: await searchSkills(body.source, body.query) })
       if (body.action === 'import') {
@@ -415,6 +436,7 @@ export async function apply(ctx) {
             })
           }
         }, (skillName, publish) => store.registerImport(skillName, publish))
+        toolRegistryRevision++
         return Response.json(imported)
       }
       throw makeError('未知的插件操作')
