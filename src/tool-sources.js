@@ -11,8 +11,14 @@ const excludedDirectories = new Set(['.git', '.github', 'coverage', 'docs', 'exa
 const maxFiles = 1200
 const maxFileBytes = 1024 * 1024
 const maxTotalBytes = 16 * 1024 * 1024
-const indexVersion = 5
+const indexVersion = 6
 const unknown = { group: 'unknown', provider: '来源未知', evidence: 'unknown' }
+const rc5BuiltinPackages = new Map([
+  ['pwsh', '@deepseek-ai/dsh-tool-pwsh'],
+  ['subagent', '@deepseek-ai/dsh-tool-subagent'],
+  ['subagent_fork', '@deepseek-ai/dsh-tool-subagent'],
+  ['workflow', '@deepseek-ai/dsh-tool-workflow'],
+])
 
 function decodeString(raw) {
   const quote = raw[0]
@@ -219,23 +225,28 @@ async function codeFiles(root, indexDir, force) {
   await visit(runtime, 0)
   const names = new Map()
   const registrationFiles = []
-  const scan = { names, registrationFiles }
+  const importedFiles = new Set()
+  const scan = { names, registrationFiles, factoryFiles: [] }
   if (!complete) return scan
   const file = indexDir && join(indexDir, createHash('sha256').update(root).digest('hex') + '.json')
-  const fingerprint = JSON.stringify(await Promise.all([...files, join(root, 'package.json')].map(async path => {
+  const fileStats = await Promise.all([...files, join(root, 'package.json')].map(async path => {
     const info = await stat(path).catch(() => undefined)
     return [path, info?.size, info?.mtimeMs, info?.ctimeMs]
-  })))
+  }))
+  const fingerprint = JSON.stringify(fileStats)
   if (file && !force) {
     try {
       const saved = JSON.parse(await readFile(file, 'utf8'))
-      if (saved.version === indexVersion && saved.fingerprint === fingerprint && Array.isArray(saved.registrationFiles)) {
-        return { names: new Map(saved.names), registrationFiles: saved.registrationFiles }
+      if (saved.version === indexVersion && saved.fingerprint === fingerprint
+        && Array.isArray(saved.registrationFiles) && Array.isArray(saved.factoryFiles)) {
+        return { names: new Map(saved.names), registrationFiles: saved.registrationFiles, factoryFiles: saved.factoryFiles }
       }
     } catch {}
   }
-  for (const path of files) {
+  const scannedFiles = new Set()
+  for (const [path, size] of fileStats.slice(0, files.length)) {
     if (!complete) break
+    if (size > maxFileBytes) continue
     let content
     try {
       content = await readFile(path, 'utf8')
@@ -243,7 +254,13 @@ async function codeFiles(root, indexDir, force) {
       bytes += size
       if (size > maxFileBytes || bytes > maxTotalBytes) { complete = false; break }
     } catch { complete = false; break }
-    if (/\btools\s*\.\s*register\s*\(/.test(content)) registrationFiles.push(path)
+    scannedFiles.add(path)
+    if (/\btools\s*\.\s*register\s*\(/.test(content)) {
+      registrationFiles.push(path)
+      for (const [, specifier] of content.matchAll(/\bfrom\s*['"](\.{1,2}\/[^'"\r\n]+)['"]/g)) {
+        importedFiles.add(join(dirname(path), specifier))
+      }
+    }
     const found = staticToolNames(content)
     if (!found) continue
     for (const name of found) {
@@ -252,12 +269,13 @@ async function codeFiles(root, indexDir, force) {
       names.set(name, paths)
     }
   }
-  if (!complete) return { names: new Map(), registrationFiles: [] }
+  if (!complete) return { names: new Map(), registrationFiles: [], factoryFiles: [] }
+  scan.factoryFiles = [...importedFiles].filter(path => scannedFiles.has(path))
   if (file) {
     const temporary = file + '.' + randomUUID() + '.tmp'
     try {
       await mkdir(indexDir, { recursive: true })
-      await writeFile(temporary, JSON.stringify({ version: indexVersion, fingerprint, names: [...names], registrationFiles }))
+      await writeFile(temporary, JSON.stringify({ ...scan, version: indexVersion, fingerprint, names: [...names] }))
       await rename(temporary, file)
     } catch {
       // A read-only or unavailable index directory should not block the host.
@@ -329,7 +347,7 @@ export async function resolveToolSources(ctx, scope, definitions, { entries, ind
   for (const { identity, scan } of packages.values()) {
     const bundle = bundles.find(row => row.name === identity.name)
     if (bundle?.availability === 'profile' && bundle.installed === false) continue
-    activePackages.push({ identity, files: scan.registrationFiles, bundle })
+    activePackages.push({ identity, files: scan.registrationFiles, factoryFiles: scan.factoryFiles, bundle })
     for (const [name, files] of scan.names) {
       if (!result.has(name)) continue
       const rows = candidates.get(name) ?? []
@@ -338,11 +356,13 @@ export async function resolveToolSources(ctx, scope, definitions, { entries, ind
     }
   }
   const sourceFiles = new Map()
-  async function matchesEvidence(owner, evidence) {
-    for (const file of owner.files) {
+  async function matchesEvidence(files, ...evidence) {
+    for (const file of files) {
       if (!sourceFiles.has(file)) sourceFiles.set(file, readFile(file, 'utf8').catch(() => ''))
-      if ((await sourceFiles.get(file)).includes(evidence)) return owner
+      const content = await sourceFiles.get(file)
+      if (evidence.every(value => content.includes(value))) return true
     }
+    return false
   }
   await Promise.all(definitions.map(async definition => {
     const { name } = definition
@@ -369,10 +389,20 @@ export async function resolveToolSources(ctx, scope, definitions, { entries, ind
         : description?.length >= 40 ? description : undefined
       evidence = matchText === handler ? 'registered-handler' : 'registered-description'
       matches = matchText
-        ? (await Promise.all((owners ?? activePackages).map(owner => matchesEvidence(owner, matchText)))).filter(Boolean)
+        ? (await Promise.all((owners ?? activePackages).map(async owner => {
+          if (await matchesEvidence(owner.files, matchText)) return owner
+          if (!owners && handler && !wrapped && description?.length >= 40
+            && await matchesEvidence(owner.factoryFiles, handler, description)) return owner
+        }))).filter(Boolean)
         : []
     }
     if (matches.length !== 1) {
+      const builtin = rc5BuiltinPackages.get(name)
+      if (!owners && matches.length === 0 && builtin && activePackages.some(({ identity }) =>
+        identity.name === builtin && identity.version === '0.2.2-rc.5')) {
+        result.set(name, { group: 'builtin', provider: builtin, evidence: 'host-module' })
+        return
+      }
       result.set(name, unknown)
       return
     }

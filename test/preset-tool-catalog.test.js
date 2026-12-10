@@ -335,6 +335,74 @@ test('a global package needs a live loader entry before it can provide source ev
     after.tools.find(tool => tool.name === 'observe').provider], ['unknown', '来源未知'])
 })
 
+test('oversized client bundles do not hide server-side tool registration', async t => {
+  const pkg = { name: 'fixture-sidebar', moduleName: 'fixture-sidebar', files: {
+    'lib/client.js': ' '.repeat(1024 * 1024 + 1),
+    'lib/index.js': "ctx.tools.register({ name: 'sidebar_open', parameters: {} })",
+  } }
+  const { post } = await runtime(t, {
+    packages: [pkg],
+    plugins: [{ moduleName: pkg.moduleName, enabled: true, fiberPhase: 'active' }],
+    presetTools: { standard: [{ name: 'sidebar_open', parameters: {} }] },
+  })
+  const state = await (await post({ action: 'state', presetId: 'standard' })).json()
+  assert.equal(state.tools.find(row => row.name === 'sidebar_open').provider, pkg.name)
+})
+
+test('a registered tool can be attributed to its imported definition factory', async t => {
+  const description = 'Load on-demand tools and return their full parameter schemas.'
+  const execute = async (args, exec) => bridge.find(exec?.agent, args)
+  const factory = `export function createDefinitions(bridge) {
+    return [{ name: FIND_TOOL, description: ${JSON.stringify(description)}, execute: ${execute} }];
+  }`
+  const manager = { name: 'fixture-tool-manager', moduleName: 'fixture-tool-manager', files: {
+    'dist/index.js': "import { createDefinitions } from './factory.js';\nfor (const definition of createDefinitions(bridge)) tools.register(definition);",
+    'dist/factory.js': factory,
+  } }
+  const unrelated = { name: 'fixture-unrelated', moduleName: 'fixture-unrelated', files: {
+    'dist/index.js': "tools.register({ name: 'unrelated', parameters: {} })",
+    'dist/factory.js': factory,
+  } }
+  const { post } = await runtime(t, {
+    packages: [manager, unrelated],
+    plugins: [manager, unrelated].map(({ moduleName }) => ({ moduleName, enabled: true, fiberPhase: 'active' })),
+    presetTools: { standard: [{ name: 'tool_find', description, execute, parameters: {} }] },
+  })
+  const state = await (await post({ action: 'state', presetId: 'standard' })).json()
+  assert.equal(state.tools.find(row => row.name === 'tool_find').provider, manager.name)
+})
+
+test('known rc.5 built-ins require an active host package and respect explicit registration evidence', async t => {
+  const builtins = ['pwsh', 'subagent', 'workflow'].map(tool => {
+    const name = `@deepseek-ai/dsh-tool-${tool}`
+    return { name, moduleName: name, version: '0.2.2-rc.5' }
+  })
+  const override = { name: 'fixture-workflow', moduleName: 'fixture-workflow', files: {
+    'index.js': "ctx.tools.register({ name: 'workflow', parameters: {} })",
+  } }
+  const names = ['pwsh', 'subagent', 'subagent_fork', 'workflow']
+  const definitions = names.map(name => ({ name, parameters: {} }))
+  const { post } = await runtime(t, {
+    packages: [...builtins, override],
+    compositions: {
+      standard: builtins,
+      custom: [...builtins, override],
+    },
+    presetTools: { standard: definitions, minimal: definitions, custom: definitions },
+  })
+  async function rows(presetId) {
+    const state = await (await post({ action: 'state', presetId })).json()
+    return new Map(state.tools.map(row => [row.name, row]))
+  }
+  const standard = await rows('standard')
+  for (const [index, name] of names.entries()) {
+    assert.equal(standard.get(name).group, 'builtin')
+    assert.equal(standard.get(name).provider, builtins[[0, 1, 1, 2][index]].name)
+  }
+  assert.equal((await rows('minimal')).get('pwsh').group, 'unknown')
+  assert.equal((await rows('custom')).get('workflow').provider, override.name)
+})
+
 test('independent registration functions can reuse a local tool alias', async t => {
   const pkg = { name: 'fixture-search', moduleName: 'fixture-search', files: {
     'index.js': `
