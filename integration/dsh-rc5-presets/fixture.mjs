@@ -224,13 +224,17 @@ try {
     }
   }
 
-  function capturedPtcSdkNames(request) {
-    const text = (request.messages ?? []).map(message => {
+  function capturedRequestText(request) {
+    return (request.messages ?? []).map(message => {
       if (typeof message.content === 'string') return message.content;
       if (!Array.isArray(message.content)) return '';
       return message.content.map(block => typeof block === 'string'
         ? block : typeof block?.text === 'string' ? block.text : '').join('\n');
     }).join('\n');
+  }
+
+  function capturedPtcSdkNames(request) {
+    const text = capturedRequestText(request);
     const names = new Set();
     for (const match of text.matchAll(/interface Tool(?:Args|Output)Map \{([\s\S]*?)\n\}/g)) {
       for (const line of match[1].split('\n')) {
@@ -355,8 +359,42 @@ try {
       assert.deepEqual([...actual.budget.toolNames].sort(), previewNames)
       assert.deepEqual([...actual.budget.skillNames].sort(), capturedSkillNames)
       assert.equal(actual.budget.categoryCounts.runCode, presetId === 'ptc' ? 1 : 0)
+      const captured = firstTurnAgentRequests[0]
+      for (const schema of captured.tools) {
+        const row = actual.budget.toolRows.find(tool => tool.name === schema.name)
+        assert.equal(row?.tokens, estimateTextTokens(JSON.stringify(schema)) + 4, `${presetId}: ${schema.name} uses the captured schema`)
+        assert.equal(nativePreview.budget.toolRows.find(tool => tool.name === schema.name)?.tokens, row.tokens)
+      }
+      assert.equal(actual.budget.toolRows.find(tool => tool.name === 'mcp__fixture_docs__search')?.provider, 'fixture_docs')
+      assert.equal(actual.budget.toolRows.find(tool => tool.name === 'mcp__fixture_docs__search')?.evidence, 'mcp-bridge')
+      for (const name of windowsNames) {
+        const row = actual.budget.toolRows.find(tool => tool.name === name)
+        const estimated = nativePreview.budget.toolRows.find(tool => tool.name === name)
+        assert.equal(row?.provider, name.startsWith('mcp__') ? 'windows' : 'dsh-windows-mcp')
+        assert.equal(estimated?.provider, row.provider)
+      }
       if (presetId === 'ptc') {
         const sdkNames = capturedPtcSdkNames(firstTurnAgentRequests[0])
+        const sdkBlock = captured.messages.flatMap(message => Array.isArray(message.content)
+          ? message.content.map(block => block.text)
+          : [message.content]).find(text => text?.includes('interface ToolArgsMap'))
+        const sdkStart = sdkBlock?.indexOf('## Writing code for run_code')
+        assert.ok(sdkStart >= 0, 'captured system prompt includes the rc.5 SDK section')
+        const sdk = sdkBlock.slice(sdkStart)
+        const tokensByName = new Map()
+        let cursor = 0
+        for (const { name, text } of sdkDeclarations(sdk)) {
+          const start = sdk.indexOf(text, cursor)
+          assert.ok(start >= cursor, `captured SDK declaration for ${name}`)
+          cursor = start + text.length
+          const tokens = estimateTextTokens(sdk.slice(0, cursor)) - estimateTextTokens(sdk.slice(0, start))
+          tokensByName.set(name, (tokensByName.get(name) ?? 0) + tokens)
+        }
+        for (const name of sdkNames) {
+          const tokens = tokensByName.get(name)
+          assert.equal(actual.budget.toolRows.find(tool => tool.name === name)?.tokens, tokens)
+          assert.equal(nativePreview.budget.toolRows.find(tool => tool.name === name)?.tokens, tokens)
+        }
         assert.equal(actual.budget.categoryCounts.tool + actual.budget.categoryCounts.mcp, sdkNames.length,
           'the settled first-request record counts exactly the PTC SDK declarations')
         assert.equal(actual.budget.count, sdkNames.length + actual.budget.categoryCounts.skill + 1,

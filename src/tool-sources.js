@@ -1,4 +1,6 @@
-import { readdir, readFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { dirname, extname, isAbsolute, join, parse } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { activeModuleEntries } from './active-modules.js'
@@ -9,7 +11,7 @@ const excludedDirectories = new Set(['.git', '.github', 'coverage', 'docs', 'exa
 const maxFiles = 1200
 const maxFileBytes = 1024 * 1024
 const maxTotalBytes = 16 * 1024 * 1024
-const packageScans = new Map()
+const unknown = { group: 'unknown', provider: '来源未知', evidence: 'unknown' }
 
 function decodeString(raw) {
   const quote = raw[0]
@@ -169,7 +171,7 @@ function staticToolNames(source) {
   return names
 }
 
-async function codeFiles(root) {
+async function codeFiles(root, indexDir, force) {
   const files = []
   let bytes = 0
   let complete = true
@@ -190,27 +192,53 @@ async function codeFiles(root) {
       }
     }
   }
-  await visit(root, 0)
-  const names = new Set()
-  for (const file of files) {
+  const lib = join(root, 'lib')
+  const runtime = (await stat(lib).catch(() => undefined))?.isDirectory() ? lib : root
+  await visit(runtime, 0)
+  const names = new Map()
+  if (!complete) return names
+  const file = indexDir && join(indexDir, createHash('sha256').update(root).digest('hex') + '.json')
+  const fingerprint = JSON.stringify(await Promise.all([...files, join(root, 'package.json')].map(async path => {
+    const info = await stat(path).catch(() => undefined)
+    return [path, info?.size, info?.mtimeMs, info?.ctimeMs]
+  })))
+  if (file && !force) {
+    try {
+      const saved = JSON.parse(await readFile(file, 'utf8'))
+      if (saved.version === 1 && saved.fingerprint === fingerprint) return new Map(saved.names)
+    } catch {}
+  }
+  for (const path of files) {
     if (!complete) break
     let content
     try {
-      content = await readFile(file, 'utf8')
+      content = await readFile(path, 'utf8')
       const size = Buffer.byteLength(content)
       bytes += size
       if (size > maxFileBytes || bytes > maxTotalBytes) { complete = false; break }
     } catch { complete = false; break }
     const found = staticToolNames(content)
-    if (!found) { complete = false; break }
-    for (const name of found) names.add(name)
+    if (!found) continue
+    for (const name of found) {
+      const paths = names.get(name) ?? []
+      paths.push(path)
+      names.set(name, paths)
+    }
   }
-  return { names, complete }
-}
-
-function scanPackage(root) {
-  if (!packageScans.has(root)) packageScans.set(root, codeFiles(root))
-  return packageScans.get(root)
+  if (!complete) return new Map()
+  if (file) {
+    const temporary = file + '.' + randomUUID() + '.tmp'
+    try {
+      await mkdir(indexDir, { recursive: true })
+      await writeFile(temporary, JSON.stringify({ version: 1, fingerprint, names: [...names] }))
+      await rename(temporary, file)
+    } catch {
+      // A read-only or unavailable index directory should not block the host.
+    } finally {
+      await rm(temporary, { force: true }).catch(() => {})
+    }
+  }
+  return names
 }
 
 async function packageForModule(ctx, entry) {
@@ -218,7 +246,7 @@ async function packageForModule(ctx, entry) {
     ? (ctx.baseUrl ?? import.meta.url)
     : (entry.baseUrl ?? ctx.baseUrl ?? import.meta.url)
   try {
-    const packageService = ctx.get?.('pluginPackages') ?? ctx.pluginPackages
+    const packageService = ctx.get ? ctx.get('pluginPackages') : ctx.pluginPackages
     const fromHostResolver = packageService?.packageOf(entry.moduleName, baseUrl)
     if (fromHostResolver?.name && fromHostResolver.dir) return fromHostResolver
   } catch {}
@@ -228,6 +256,7 @@ async function packageForModule(ctx, entry) {
     if (moduleName.startsWith('file:')) modulePath = fileURLToPath(moduleName)
     else if (isAbsolute(moduleName)) modulePath = moduleName
     else if (moduleName.startsWith('.') && baseUrl.startsWith('file:')) modulePath = fileURLToPath(new URL(moduleName, baseUrl))
+    else modulePath = createRequire(baseUrl).resolve(moduleName)
   } catch {}
   if (!modulePath) return undefined
   let current = dirname(modulePath)
@@ -245,59 +274,77 @@ async function packageForModule(ctx, entry) {
   }
 }
 
-export async function resolveToolSources(ctx, scope, definitions) {
+export async function resolveToolSources(ctx, scope, definitions, { entries, indexDir, force, scans = new Map(), ptc = false } = {}) {
   const result = new Map()
   for (const definition of definitions) {
     const server = mcpServerOf(definition.name)
     if (server) result.set(definition.name, { group: 'mcp', provider: server, evidence: 'mcp-name' })
-    else result.set(definition.name, { group: 'unknown', provider: '来源未知', evidence: 'unknown' })
+    else result.set(definition.name, unknown)
   }
 
-  let entries
-  try { entries = await activeModuleEntries(ctx, scope) } catch { return result }
   const packages = new Map()
-  await Promise.all(entries.map(async entry => {
+  await Promise.all((entries ?? await activeModuleEntries(ctx, scope)).map(async entry => {
     const identity = await packageForModule(ctx, entry)
     if (!identity?.name || !identity.dir) return
     const key = `${identity.name}\u0000${identity.dir}`
     if (!packages.has(key)) packages.set(key, { identity, scan: undefined })
   }))
   await Promise.all([...packages.values()].map(async candidate => {
-    candidate.scan = await scanPackage(candidate.identity.dir)
+    const root = candidate.identity.dir
+    if (!scans.has(root)) scans.set(root, codeFiles(root, indexDir, force))
+    candidate.scan = await scans.get(root)
   }))
 
   let bundles = []
   try { bundles = await ctx.pluginManager?.listBundles?.() ?? [] } catch {}
   const candidates = new Map()
   for (const { identity, scan } of packages.values()) {
-    if (!scan?.complete) continue
-    for (const name of scan.names) {
+    for (const [name, files] of scan) {
       if (!result.has(name)) continue
+      const bundle = bundles.find(row => row.name === identity.name)
+      if (bundle?.availability === 'profile' && bundle.installed === false) continue
       const rows = candidates.get(name) ?? []
-      rows.push({ identity, bundle: bundles.find(row => row.name === identity.name) })
+      rows.push({ identity, files, bundle })
       candidates.set(name, rows)
     }
   }
-  for (const [name, owners] of candidates) {
-    if (result.get(name)?.evidence === 'mcp-name') {
-      result.set(name, { group: 'unknown', provider: '来源未知', evidence: 'unknown' })
-      continue
+  await Promise.all(definitions.map(async definition => {
+    const { name } = definition
+    const owners = candidates.get(name)
+    const server = mcpServerOf(name)
+    // rc.5's bridge builds definitions dynamically and supplies projectContent.
+    const projection = definition.projectContent
+    if (server && typeof projection === 'function'
+      && Function.prototype.toString.call(projection).includes('projections.get(exec)')) {
+      result.set(name, { group: 'mcp', provider: server, evidence: 'mcp-bridge' })
+      return
     }
-    if (owners.length !== 1) continue
-    const { identity, bundle } = owners[0]
-    let group
-    if (bundle?.availability === 'installation') group = 'builtin'
-    else if (bundle?.availability === 'profile' && bundle.installed === true) group = 'plugin'
-    else continue
-    result.set(name, { group, provider: identity.name, evidence: 'package-declaration' })
-  }
+    if (!owners) return
+    const requireMatch = owners.length > 1 || !!server
+    const matches = requireMatch ? (await Promise.all(owners.map(async owner => {
+      const handler = typeof definition.execute === 'function' && Function.prototype.toString.call(definition.execute)
+      if (!handler) return undefined
+      for (const file of owner.files) {
+        const content = await readFile(file, 'utf8').catch(() => '')
+        if (content.includes(handler)) return owner
+      }
+    }))).filter(Boolean) : owners
+    if (matches.length !== 1) {
+      result.set(name, unknown)
+      return
+    }
+    const { identity, bundle } = matches[0]
+    const repository = identity.manifest?.repository
+    const official = (typeof repository === 'string' ? repository : repository?.url)
+      ?.replace(/^git\+/, '').replace(/\.git$/, '') === 'https://github.com/deepseek-ai/deepseek-harness'
+    const group = bundle?.availability === 'installation' || (official && identity.name.startsWith('@deepseek-ai/dsh-'))
+      ? 'builtin' : 'plugin'
+    result.set(name, { group, provider: identity.name, evidence: requireMatch ? 'registered-handler' : 'package-declaration' })
+  }))
+  if (ptc) result.set('run_code', { group: 'builtin', provider: '@deepseek-ai/dsh-tool-executor-ptc', evidence: 'executor-transport' })
   return result
 }
 
 export function sourceForDefinition(sources, definition) {
-  return sources?.get(definition.name) ?? { group: 'unknown', provider: '来源未知', evidence: 'unknown' }
-}
-
-export function invalidateToolSourceCache() {
-  packageScans.clear()
+  return sources?.get(definition.name) ?? unknown
 }

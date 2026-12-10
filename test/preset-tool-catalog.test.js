@@ -236,8 +236,8 @@ test('the selected Agent catalog shows provider evidence separately from loading
   assert.equal(disabled.budget.count, 1)
 })
 
-test('the captured first-request record uses source evidence from the Agent context composition', async t => {
-  const { post, handlers, scopes, setAgent } = await runtime(t, {
+test('the captured first request keeps its source after the registered tool changes', async t => {
+  const { post, handlers, scopes, setAgent, removeMcpSchema, addMcpSchema } = await runtime(t, {
     packages: [{ name: '@acme/context-tools', moduleName: '@acme/context-tools', files: {
       'src/index.js': "export function apply(ctx) { ctx.tools.register(defineTool({ name: 'observe', description: 'Observe context', parameters: {} })) }",
     } }],
@@ -261,12 +261,20 @@ test('the captured first-request record uses source evidence from the Agent cont
       { type: 'assistant/message', seq: 3, data: { turn: 0, step: 0, usage: { inputTokens: 12 } } },
     ],
   }
+  const declared = { name: 'observe', description: 'Observe context', parameters: {} }
+  const toolSet = { view: () => new Map([['observe', declared]]) }
+  await handlers.get('system-prompt/assemble')(null, { scope: agent, signal: new AbortController().signal, toolSet },
+    async () => ({ sections: [], tools: [declared] }))
+  handlers.get('session/event')?.(session, { type: 'request/header', data: { reason: 'initial' } })
+  removeMcpSchema('observe', ['standard'])
+  addMcpSchema({ ...declared, description: 'Replacement' }, ['standard'])
   handlers.get('session/event')?.(session, { type: 'assistant/message' })
 
   const state = await (await post({ action: 'state', presetId: 'standard', sessionId })).json()
   assert.ok(state.actual.budget.breakdown.some(row => row.key === 'plugin-tools'),
     'the captured request record attributes the declared tool to its active preset package')
   assert.equal(state.actual.budget.breakdown.some(row => row.key === 'unknown-tools'), false)
+  assert.equal(state.actual.budget.toolRows[0].provider, '@acme/context-tools')
 })
 
 test('the selected catalog rejects conflicting owners and accepts a static declaration from an active package', async t => {
@@ -274,7 +282,7 @@ test('the selected catalog rejects conflicting owners and accepts a static decla
     { moduleName: '@acme/context-tools', baseUrl: 'file:///profile/preset.yml', useHostBase: true },
     { moduleName: '@acme/overlap', baseUrl: 'file:///profile/preset.yml', useHostBase: true },
   ] }
-  const { post } = await runtime(t, {
+  const { post, handlers } = await runtime(t, {
     packages: [
       { name: '@acme/context-tools', moduleName: '@acme/context-tools', files: {
         'src/index.js': "const definition = { name: 'observe', description: 'Observe context', parameters: {} }; export function apply(ctx) { ctx.tools.register(definition) }",
@@ -298,6 +306,7 @@ test('the selected catalog rejects conflicting owners and accepts a static decla
   assert.deepEqual([observe.group, observe.provider, observe.sourceEvidence], ['unknown', '来源未知', 'unknown'])
 
   compositions.standard.pop()
+  handlers.get('tools/change')()
   const afterUnload = await (await post({ action: 'state', presetId: 'standard' })).json()
   const singleOwner = afterUnload.tools.find(tool => tool.name === 'observe')
   assert.deepEqual([singleOwner.group, singleOwner.provider, singleOwner.sourceEvidence],
@@ -309,7 +318,7 @@ test('the selected catalog rejects conflicting owners and accepts a static decla
 
 test('a global package needs a live loader entry before it can provide source evidence', async t => {
   const plugin = { moduleName: '@acme/context-tools', enabled: true, fiberPhase: 'active' }
-  const { post } = await runtime(t, {
+  const { post, handlers } = await runtime(t, {
     packages: [{ name: '@acme/context-tools', moduleName: '@acme/context-tools', files: {
       'src/index.js': "export function apply(ctx) { ctx.tools.register(defineTool({ name: 'observe', description: 'Observe context', parameters: {} })) }",
     } }],
@@ -320,9 +329,43 @@ test('a global package needs a live loader entry before it can provide source ev
   assert.equal(before.tools.find(tool => tool.name === 'observe').provider, '@acme/context-tools')
 
   plugin.fiberPhase = 'unloading'
+  handlers.get('plugin-manager/changed')()
   const after = await (await post({ action: 'state', presetId: 'standard' })).json()
   assert.deepEqual([after.tools.find(tool => tool.name === 'observe').group,
     after.tools.find(tool => tool.name === 'observe').provider], ['unknown', '来源未知'])
+})
+
+test('the budget resolves the effective same-name definition and manual refresh reloads package evidence', async t => {
+  const first = { name: 'fixture-first', moduleName: 'fixture-first', files: {
+    'index.js': "ctx.tools.register({ name: 'collision', parameters: {}, execute: () => 'first' })",
+  } }
+  const second = { name: 'fixture-second', moduleName: 'fixture-second', files: {
+    'index.js': "ctx.tools.register({ name: 'collision', parameters: {}, execute: () => 'second' })",
+  } }
+  const definition = { name: 'collision', description: 'Scoped capability', parameters: {}, execute: () => 'second' }
+  const { post, home, addMcpSchema, removeMcpSchema } = await runtime(t, {
+    packages: [first, second],
+    plugins: [first, second].map(({ moduleName }) => ({ moduleName, enabled: true, fiberPhase: 'active' })),
+    presetTools: { standard: [definition] },
+  })
+  const state = async refresh => (await post({ action: 'state', presetId: 'standard', refresh })).json()
+  const row = state => state.budget.toolRows.find(tool => tool.name === 'collision')
+  const initial = await state()
+  assert.equal(row(initial).provider, 'fixture-second')
+
+  removeMcpSchema('collision', ['standard'])
+  addMcpSchema({ ...definition, execute: () => 'first' }, ['standard'])
+  const replaced = await state()
+  assert.equal(row(replaced).provider, 'fixture-first')
+  assert.equal(row(replaced).tokens, row(initial).tokens)
+  assert.equal(replaced.budget.count, initial.budget.count)
+  assert.equal(replaced.budget.total, initial.budget.total)
+
+  for (const { name } of [first, second]) {
+    await writeFile(join(home, 'packages', name, 'index.js'), 'export {}')
+  }
+  assert.equal(row(await state()).provider, 'fixture-first')
+  assert.equal(row(await state(true)).group, 'unknown')
 })
 
 test('an installation-provided DSH resource tool stays built in when also declared by the profile', async t => {

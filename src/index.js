@@ -10,11 +10,12 @@ import { quoteMonthly } from './pricing.js'
 import { formatBudget, readInitial, sdkDeclarations } from './accounting.js'
 import { importSkill, searchSkills } from './discovery.js'
 import { formatGitHubComparison } from './plugin-update.js'
-import { invalidateToolSourceCache, resolveToolSources, sourceForDefinition } from './tool-sources.js'
-import { resolveToolManagerPolicy } from './tool-manager-policy.js'
+import { resolveToolSources, sourceForDefinition } from './tool-sources.js'
+import { activeManager, resolveToolManagerPolicy } from './tool-manager-policy.js'
+import { activeModuleEntries } from './active-modules.js'
 
 export const name = 'dsh-capability-manager'
-export const inject = ['connection', 'agentPresets', 'agents', 'workspaceRegistry', 'skills', 'tools', 'systemPrompt', 'agentDefaultModel', 'llm', 'pluginManager', 'workingDirectory']
+export const inject = ['connection', 'loader', 'agentPresets', 'agents', 'workspaceRegistry', 'skills', 'tools', 'systemPrompt', 'agentDefaultModel', 'llm', 'pluginManager', 'workingDirectory']
 
 const presetNames = { standard: '标准模式', ptc: 'PTC 模式', minimal: '极简模式', cordis: '创造模式', creative: '创造模式' }
 const globalHome = () => resolve(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'))
@@ -54,10 +55,14 @@ export async function apply(ctx) {
   const policies = new WeakMap()
   const assembledSkills = new WeakMap()
   const catalogStep = new AsyncLocalStorage()
-  const firstSystemSections = new WeakMap()
+  const pendingAssembly = new WeakMap()
+  const firstRequestAssembly = new WeakMap()
   const collected = new WeakSet()
   const recording = new Map()
   const recordsDir = join(home, 'capability-manager-first-requests')
+  const indexDir = join(home, 'capability-manager-tool-sources')
+  const inventoryByPreset = new Map()
+  let packageScans = new Map()
   const settingRestrictions = new WeakMap()
   const removedOnDispose = new Set()
   let toolRegistryRevision = 0
@@ -78,10 +83,37 @@ export async function apply(ctx) {
     restoreToolView()
     for (const dispose of removedOnDispose) dispose()
   }, 'capability-manager.runtime')
-  ctx.on('tools/change', () => {
+  function invalidateInventory(resetScans = false) {
     toolRegistryRevision++
-    invalidateToolSourceCache()
-  })
+    inventoryByPreset.clear()
+    if (resetScans) packageScans = new Map()
+  }
+  ctx.on('tools/change', () => invalidateInventory(true))
+  ctx.on('plugin-manager/changed', () => invalidateInventory(true))
+
+  function buildInventory(presetId, scope, definitions, ptc, force) {
+    const scans = packageScans
+    return activeModuleEntries(ctx, scope, presetId).then(async entries => {
+      const [sources, manager] = await Promise.all([
+        resolveToolSources(ctx, scope, definitions, { entries, indexDir, scans, force, ptc }),
+        activeManager(ctx, scope, entries),
+      ])
+      return { sources, manager }
+    })
+  }
+
+  function presetInventory(presetId, scope, { defaults, ptc }, force) {
+    const current = inventoryByPreset.get(presetId)
+    if (current?.scope === scope && current.ptc === ptc && current.definitions.length === defaults.length
+      && defaults.every((definition, index) => definition === current.definitions[index])) return current.value
+    const value = buildInventory(presetId, scope, defaults, ptc, force)
+    const entry = { scope, ptc, definitions: defaults, value }
+    inventoryByPreset.set(presetId, entry)
+    void value.catch(() => {
+      if (inventoryByPreset.get(presetId) === entry) inventoryByPreset.delete(presetId)
+    })
+    return value
+  }
 
   function bind(agent) {
     const presetId = ctx.agentPresets.composedPreset(agent.ctx)
@@ -125,6 +157,9 @@ export async function apply(ctx) {
     if (dispose) dispose()
   })
   ctx.on('system-prompt/assemble', async (_presentation, { scope, signal, toolSet, toolStep }, next) => {
+    const trackRequest = scope && signal && policies.has(scope) && !collected.has(scope) && !firstRequestAssembly.has(scope)
+    const definitions = trackRequest && (toolSet?.view(scope).values()
+      ?? readDefinitions(ctx.tools, scope).filter(tool => toolStep?.declares(tool)))
     const result = await next()
     if (scope && signal && policies.has(scope)) {
       const skill = ctx.tools.get?.('skill', scope)
@@ -132,10 +167,16 @@ export async function apply(ctx) {
         : toolStep && isSkillLoader(skill) && toolStep.declares(skill)
       if (supportsSkills !== undefined) assembledSkills.set(scope, { signal, supportsSkills })
     }
-    if (scope && policies.has(scope) && !collected.has(scope) && !firstSystemSections.has(scope)) {
-      firstSystemSections.set(scope, result.sections.map(section => ({
+    if (trackRequest) {
+      const ptc = result.tools?.some(tool => tool.name === 'run_code')
+      const sources = resolveToolSources(ctx, scope.ctx ?? scope, [...definitions], { indexDir, scans: packageScans, ptc })
+      const sections = result.sections.map(section => ({
         name: section.name, text: textOf(section, result.variables),
-      })).filter(section => section.text))
+      })).filter(section => section.text)
+      pendingAssembly.set(scope, { sections, sources: sources.catch(error => {
+        ctx.logger.warn(`Agent capability sources: ${String(error)}`)
+        return new Map()
+      }) })
     }
     return result
   })
@@ -152,9 +193,17 @@ export async function apply(ctx) {
     ? join(recordsDir, `${id}.json`) : undefined
 
   ctx.on('session/event', (session, event) => {
-    if (event.type !== 'assistant/message' || session.header.isSeeded || !recordPath(session.id)) return
+    if (!['request/header', 'assistant/message'].includes(event.type) || session.header.isSeeded || !recordPath(session.id)) return
     const agent = ctx.agents.get(session.id)
     if (!agent || !policies.has(agent) || collected.has(agent) || recording.has(session.id)) return
+    if (event.type === 'request/header') {
+      const assembly = pendingAssembly.get(agent)
+      if (event.data?.reason === 'initial' && assembly && !firstRequestAssembly.has(agent)) {
+        firstRequestAssembly.set(agent, assembly)
+        pendingAssembly.delete(agent)
+      }
+      return
+    }
     const task = recordFirstRequest(agent, session)
     recording.set(session.id, task)
     void task.catch(error => ctx.logger.warn(`Agent capability record: ${String(error)}`))
@@ -162,10 +211,10 @@ export async function apply(ctx) {
   })
 
   async function recordFirstRequest(agent, session) {
-    const sections = firstSystemSections.get(agent)
-    const definitions = readDefinitions(ctx.tools, agent)
-    const sources = await resolveToolSources(ctx, agent.ctx, definitions)
-    const groups = new Map(definitions.map(tool => [tool.name, sourceForDefinition(sources, tool).group]))
+    const assembly = firstRequestAssembly.get(agent)
+    const sections = assembly?.sections
+    const sources = await assembly?.sources ?? new Map()
+    const groups = new Map([...sources].map(([name, source]) => [name, source.group]))
     const workspace = ctx.workspaceRegistry.list().find(row => row.sessionIds.includes(session.id))
     const workspaceSkillNames = new Set((await ctx.skills.list({ scope: agent, cwd: session.header.cwd }))
       .filter(isWorkspaceSkill).map(skill => skill.name))
@@ -182,6 +231,7 @@ export async function apply(ctx) {
       model: measured.request.model, provider: measured.request.provider,
       inputTokens: measured.measured.totals.providerUsageInputTokens,
       budget: { ...formatBudget(measured, measured.count),
+        toolRows: measured.measured.toolRows.map(row => ({ ...row, ...sourceForDefinition(sources, row) })),
         toolNames: measured.measured.toolRows.map(tool => tool.name), skillNames: measured.skillNames },
     }
     await mkdir(recordsDir, { recursive: true })
@@ -194,7 +244,7 @@ export async function apply(ctx) {
       await rm(temporary, { force: true })
     }
     collected.add(agent)
-    firstSystemSections.delete(agent)
+    firstRequestAssembly.delete(agent)
     return record
   }
 
@@ -217,6 +267,7 @@ export async function apply(ctx) {
   }
 
   async function state(body, save = false) {
+    if (body.refresh === true) invalidateInventory(true)
     const all = await ctx.agentPresets.list()
     const presets = all.map(preset => ({
       id: preset.id, name: preset.name ?? presetNames[preset.id] ?? preset.id,
@@ -251,9 +302,10 @@ export async function apply(ctx) {
       }
       const cwd = workspace?.path ?? (ctx.get?.('sessionController') ? process.cwd() : ctx.workingDirectory?.defaultDirectory)
       const facts = await inspectPreset(ctx, scope, cwd, model, windowsSettings, presetId)
-      const managerPolicy = await resolveToolManagerPolicy(ctx, scope, presetId, facts.defaults, home)
+      const inventory = await presetInventory(presetId, scope, facts, body.refresh === true)
+      const managerPolicy = await resolveToolManagerPolicy(ctx, scope, presetId, facts.defaults, home, inventory)
       facts.toolManagerPolicy = managerPolicy
-      const sources = await resolveToolSources(ctx, scope, facts.defaults)
+      const { sources } = inventory
       const buildPreview = previewPolicy => preview(ctx, facts, previewPolicy, [], sdkDeclarations, sources)
       const baseline = await buildPreview(policy)
       let draft = policy
@@ -292,6 +344,10 @@ export async function apply(ctx) {
       if (tool.name === 'skill') unresolvedCategories.add('skill')
     }
     return { ...budget, unresolvedCategories: [...unresolvedCategories],
+      toolRows: result.measured.toolRows.map(row => {
+        const { group, provider, sourceEvidence: evidence } = result.tools.find(tool => tool.name === row.name) ?? {}
+        return { ...row, group, provider, evidence }
+      }),
       toolNames: result.measured.toolRows.map(tool => tool.name), skillNames: result.skillNames }
   }
 

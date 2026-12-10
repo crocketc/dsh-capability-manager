@@ -1,12 +1,22 @@
-export async function activeModuleEntries(ctx, scope) {
+export async function activeModuleEntries(ctx, scope, presetId) {
   const entries = []
   try {
-    const compositions = await ctx.agentPresets?.inspectCompositions?.(scope) ?? []
+    let compositions = await ctx.agentPresets?.inspectCompositions?.(scope) ?? []
+    // rc.5 accepts a joined Agent context here, while acquireScope returns a
+    // standing scope key. Use its retained preset inventory for budget reads.
+    if (!compositions.length && presetId) {
+      compositions = (await ctx.agentPresets?.inspectCompositions?.() ?? []).filter(row => row.id === presetId)
+    }
     for (const composition of compositions) {
       for (const module of composition.modules ?? []) entries.push(module)
     }
   } catch {}
-  try {
+  if (typeof ctx.loader?.entries === 'function') {
+    for (const entry of ctx.loader.entries()) {
+      if (entry.options.group || entry.disabled || entry.fiber?.state !== 2) continue
+      entries.push({ moduleName: entry.options.name, baseUrl: entry.parent.tree.ctx.baseUrl })
+    }
+  } else try {
     const plugins = await ctx.pluginManager?.listPlugins?.() ?? []
     for (const plugin of plugins) {
       if (plugin.enabled === true && plugin.fiberPhase === 'active' && typeof plugin.moduleName === 'string') {

@@ -305,7 +305,7 @@ function apply(ctx) {
       setRefreshStatus('正在刷新能力清单…')
       setError('')
       setRecordRevision(value => value + 1)
-      const succeeded = await load({ presetId, workspaceId, ...(presetId === data.presetId && draft ? { draft } : {}) })
+      const succeeded = await load({ presetId, workspaceId, refresh: true, ...(presetId === data.presetId && draft ? { draft } : {}) })
       let versionCheck = '插件版本检查暂不可用'
       try {
         const localVersion = await request('plugin-version')

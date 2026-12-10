@@ -6,11 +6,11 @@ import { activeModuleEntries } from './active-modules.js'
 const MANAGER_PACKAGE = 'dsh-tool-manager'
 const VERIFIED_MANAGER_VERSION = '1.6.0'
 
-async function activeManager(ctx, scope) {
-  const packageService = ctx.get?.('pluginPackages') ?? ctx.pluginPackages
+export async function activeManager(ctx, scope, entries) {
+  const packageService = ctx.get ? ctx.get('pluginPackages') : ctx.pluginPackages
   const matches = new Map()
   let unresolvedCandidate = false
-  for (const entry of await activeModuleEntries(ctx, scope)) {
+  for (const entry of entries ?? await activeModuleEntries(ctx, scope)) {
     const baseUrl = entry.useHostBase === true
       ? (ctx.baseUrl ?? import.meta.url)
       : (entry.baseUrl ?? ctx.baseUrl ?? import.meta.url)
@@ -118,10 +118,10 @@ async function readSettings(home) {
  * Mirror dsh-tool-manager@1.6.0's initial-step filtering when no real Agent
  * exists yet. A selected live Agent should use DSH's own resolver instead.
  */
-export async function resolveToolManagerPolicy(ctx, scope, presetId, definitions, home) {
+export async function resolveToolManagerPolicy(ctx, scope, presetId, definitions, home, inventory) {
   const names = definitions.map(tool => tool.name)
   let identity
-  try { identity = await activeManager(ctx, scope) } catch {}
+  try { identity = inventory ? inventory.manager : await activeManager(ctx, scope) } catch {}
 
   if (identity === undefined) return { status: 'absent', hiddenNames: new Set() }
   if (identity === null || identity.version !== VERIFIED_MANAGER_VERSION) {
