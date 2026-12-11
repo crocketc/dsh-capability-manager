@@ -205,11 +205,21 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, pre
     }
   }
   const editableNames = new Set(defaults.filter(tool => canManageTool(tool, registrations?.get(tool.name), windowsGate)).map(tool => tool.name))
+  const windowsReasons = new Map()
   const requestableNames = new Set(defaults.filter(tool => {
     if (conditionalNames.has(tool.name) || excludedNames.has(tool.name)) return false
     if (!windowsGate || !isWindowsTool(tool.name)) return true
     // dsh-windows-mcp 0.2.18 applies this restriction as each Agent is created.
-    return windowsSettings?.defaultGrant === true && (tool.name === 'windows_desktop') === (windowsSettings.lazyTools !== false)
+    if (windowsSettings?.defaultGrant !== true) {
+      windowsReasons.set(tool.name, '新会话默认未获 Windows 控制授权')
+      return false
+    }
+    const lazy = windowsSettings.lazyTools !== false
+    const gateway = tool.name === 'windows_desktop'
+    windowsReasons.set(tool.name, lazy
+      ? gateway ? '这是 Windows 工具按需暴露的入口' : '通过 windows_desktop 按需提供'
+      : gateway ? 'Windows 工具直接暴露，无需按需入口' : '已获默认授权，Windows 工具直接暴露给模型')
+    return gateway === lazy
   }).map(tool => tool.name))
   const root = legacy ? api.selectExecutor(scope) : api.selectRoot(scope)
   const ptcSection = root.sections?.find(section => section.name === 'tools:sdk')
@@ -218,7 +228,7 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, pre
     .find(tool => tool.name === 'run_code') : undefined
   const supportsSkills = defaults.some(isSkillLoader)
   const skills = await ctx.skills.list({ scope, cwd })
-  return { legacy, defaults, requestableNames, editableNames, conditionalNames, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
+  return { legacy, defaults, requestableNames, editableNames, conditionalNames, windowsReasons, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
 }
 
 export async function preview(ctx, facts, policy, _globalDefinitions, declarations, sources) {
@@ -257,9 +267,9 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
       sourceEvidence: sourceInfo.evidence, loaded: inPreset, requestable,
       requestState: conditional ? 'conditional' : requestable ? 'included' : 'excluded',
       available, conditional, defaultEnabled: inPreset && nativeNames.has(tool.name) && !conditional, enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
-      reason: available ? undefined : inPreset
+      reason: available ? undefined : facts.windowsReasons?.get(tool.name) ?? (inPreset
         ? '受 DSH 门控或延迟暴露影响，无法保证开关与请求声明一致'
-        : '当前预设无法单独挂载此工具',
+        : '当前预设无法单独挂载此工具'),
       tokens: estimateTextTokens(JSON.stringify(projected(tool))) + 4,
     })
   }

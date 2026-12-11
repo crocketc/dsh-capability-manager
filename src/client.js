@@ -640,7 +640,7 @@ function apply(ctx) {
           ? currentRecord?.failed ? '无法读取实际记录' : sessionId && !currentRecord ? '正在读取实际记录…' : '暂无实际记录'
           : budgetMessage)))
 
-    const toolGroups = ['builtin', 'plugin', 'mcp', ...(data.tools.some(row => row.group === 'unknown') ? ['unknown'] : [])]
+    const toolGroups = ['builtin', 'plugin', 'mcp', 'unknown']
     const toolPanel = h('section', { className: 'dcm-card dcm-list' }, h('div', { className: 'dcm-listhead' }, h('h2', null, '工具'),
       tabs(toolGroups.map(group => [group, labelGroup(group)]), activeToolGroup, setToolGroup),
       h('span', null, `${toolTab.filter(x => x.enabled).length} / ${toolTab.length} 已启用`)),
@@ -685,18 +685,19 @@ function apply(ctx) {
     }
     function empty(text) { return h('p', { className: 'dcm-empty', role: 'status' }, text) }
     function itemRow(row, kind) {
+      const provider = kind === 'tool' ? row.provider || row.source || '来源未知' : row.source
       const toolStatus = kind === 'tool'
-        ? `${labelGroup(row.group)} · 提供者 ${row.provider || '来源未知'} · ${row.loaded ? '已加载' : '未加载'} · ${row.requestState === 'conditional' ? '由请求条件决定' : row.requestable ? '预计进入首请求' : '当前不进入首请求'}`
-        : row.reason
+        ? row.requestState === 'conditional' ? '由请求条件决定' : row.requestable ? '预计进入首请求' : '当前不进入首请求'
+        : undefined
       return h('div', { className: 'dcm-row', key: `${kind}:${row.name}` },
         h('div', { className: 'dcm-row-info' },
-          h('div', { className: 'dcm-row-title' }, h('strong', { title: row.name }, row.name), row.source ? h('small', { className: 'dcm-source', title: row.source }, row.source) : null),
+          h('div', { className: 'dcm-row-title' }, h('strong', { title: row.name }, row.name), provider ? h('small', { className: 'dcm-source', title: provider }, provider) : null),
           h('small', { title: row.description || '' }, row.description || '无说明'),
-          toolStatus ? h('small', { className: 'dcm-source-status' }, toolStatus) : null),
+          kind === 'skill' && row.reason ? h('small', { className: 'dcm-source-status' }, row.reason) : null),
         h('span', { className: 'dcm-tokens' }, `≈${n(row.tokens)} tok`),
-        row.fixed ? h('span', { className: 'dcm-fixed' }, '始终启用')
-          : kind === 'tool' && row.available === false ? h('span', { className: 'dcm-fixed', title: row.reason }, row.conditional ? '由会话决定' : row.defaultEnabled ? '默认声明' : '默认未声明')
-            : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy || !budgetReady || !sameScope, title: row.reason, onClick: () => toggle(kind, row) }, h('span')))
+        row.fixed ? h('span', { className: 'dcm-fixed', title: toolStatus }, '始终启用')
+          : kind === 'tool' && row.available === false ? h('span', { className: 'dcm-fixed', title: row.reason || toolStatus }, row.conditional ? '由会话决定' : row.defaultEnabled ? '默认进首请求' : '默认不进首请求')
+            : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy || !budgetReady || !sameScope, title: toolStatus ?? row.reason, onClick: () => toggle(kind, row) }, h('span')))
     }
   }
 

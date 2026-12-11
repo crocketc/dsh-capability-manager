@@ -165,12 +165,12 @@ async function runtime(t, options = {}) {
   return { post, addMcpSchema, removeMcpSchema, handlers, home, scopes, setAgent: (id, agent) => agents.set(id, agent) }
 }
 
-test('Windows MCP first-request budget follows the fresh-session exposure setting without offering permanent switches', async t => {
+test('Windows MCP shows why each tool is or is not in the first request without offering permanent switches', async t => {
   const { post, home } = await runtime(t)
-  for (const [plugin, expected, count] of [
-    [{}, [], 3],
-    [{ defaultGrant: true }, ['windows_desktop'], 3],
-    [{ defaultGrant: true, lazyTools: false }, ['mcp__windows__Snapshot'], 4],
+  for (const [plugin, expected, count, entryReason, mcpReason] of [
+    [{}, [], 3, /默认未获 Windows 控制授权/, /默认未获 Windows 控制授权/],
+    [{ defaultGrant: true }, ['windows_desktop'], 3, /按需暴露的入口/, /授权后按需提供|通过 windows_desktop 按需提供/],
+    [{ defaultGrant: true, lazyTools: false }, ['mcp__windows__Snapshot'], 4, /直接暴露.*无需.*入口/, /直接暴露给模型/],
   ]) {
     await writeFile(join(home, 'dsh-windows-mcp.settings.json'), JSON.stringify({ plugin }))
     const response = await post({ action: 'state', presetId: 'cordis' })
@@ -179,6 +179,8 @@ test('Windows MCP first-request budget follows the fresh-session exposure settin
     const windowsTools = state.tools.filter(tool => ['windows_desktop', 'mcp__windows__Snapshot'].includes(tool.name))
     assert.deepEqual(windowsTools.filter(tool => tool.defaultEnabled).map(tool => tool.name), expected)
     assert.ok(windowsTools.every(tool => !tool.available))
+    assert.match(windowsTools.find(tool => tool.name === 'windows_desktop').reason, entryReason)
+    assert.match(windowsTools.find(tool => tool.name === 'mcp__windows__Snapshot').reason, mcpReason)
     assert.equal(state.budget.categoryCounts.mcp, count)
   }
 })
