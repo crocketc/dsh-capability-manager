@@ -15,6 +15,7 @@
 
 ## 发布与收录
 
+- **发布前验收**默认使用本机系统安装的 DSH CLI，在隔离的 Web profile 中加载插件源码，并从桌面 DSH_HOME 创建验收副本。按当前桌面宿主版本对齐 CLI；使用副本中的工作区、会话和配置检查界面及首请求工具集合。不得让验收 Web 进程写入正在使用的桌面 DSH_HOME。操作步骤见[桌面 profile Web 验收流程](integration/dsh-ui-smoke/README.md)。
 - **同步**指将插件源码提交并推送到本项目自己的 GitHub 仓库；常规发布不要求创建 GitHub Release 或 Tag。
 - **发布**指升级 npm 包版本并发布到 npm。新功能发布使用预先确定的新版本号；本项目通过 GitHub Actions 的 npm Trusted Publishing（OIDC）发布，publisher 绑定 npm 包、GitHub owner/repository 和 workflow 文件，不在仓库或工作流中保存长期 npm 发布令牌。配置允许直接执行 `npm publish`；默认不授予 `npm dist-tag`，确需由工作流管理 dist-tag 时再单独启用。
 - **发布验收**在版本源码提交并同步到 `main` 后触发发布 workflow；workflow 全部成功，且 npm 官方 registry 查询到目标版本、`latest` 指向该版本，才算发布完成。`package.json` 和 README 中的版本号描述源码或包内容，不单独证明已发布。
