@@ -150,7 +150,8 @@ export async function apply(ctx) {
   }
 
   ctx.on('agent/created', ({ agent, source }) => {
-    if (source === 'startup' || source === 'clear') bind(agent)
+    const blankResume = source === 'resume' && !agent.session.header.isSeeded && !agent.session.requestHeader()
+    if (source === 'startup' || source === 'clear' || blankResume) bind(agent)
   })
   ctx.on('agent-preset/selected', id => {
     const agent = ctx.agents.get(id)
@@ -163,6 +164,7 @@ export async function apply(ctx) {
   ctx.on('system-prompt/assemble', async (_presentation, { scope, signal, toolSet, toolStep }, next) => {
     const trackRequest = scope && signal && policies.has(scope) && !collected.has(scope)
       && !firstRequestAssembly.has(scope) && !scope.session?.requestHeader?.()
+    const presetId = trackRequest ? ctx.agentPresets.composedPreset(scope.ctx) : undefined
     const definitions = trackRequest && (toolSet?.view(scope).values()
       ?? readDefinitions(ctx.tools, scope).filter(tool => toolStep?.declares(tool)))
     const result = await next()
@@ -178,7 +180,7 @@ export async function apply(ctx) {
       const sections = result.sections.map(section => ({
         name: section.name, text: textOf(section, result.variables),
       })).filter(section => section.text)
-      pendingAssembly.set(scope, { sections, sources: sources.catch(error => {
+      pendingAssembly.set(scope, { presetId, sections, sources: sources.catch(error => {
         ctx.logger.warn(`Agent capability sources: ${String(error)}`)
         return new Map()
       }) })
@@ -225,7 +227,7 @@ export async function apply(ctx) {
     const workspaceSkillNames = new Set((await ctx.skills.list({ scope: agent, cwd: session.header.cwd }))
       .filter(isWorkspaceSkill).map(skill => skill.name))
     const measured = readInitial(session.ownEvents(), {
-      presetId: session.header.agentPreset ?? ctx.agentPresets.composedPreset(agent.ctx),
+      presetId: assembly?.presetId ?? session.header.agentPreset,
       workspaceId: workspace?.id ?? '',
       groupByName: groups, firstSystemSections: sections, workspaceSkillNames,
       baseSectionNames: sections?.filter(section => !section.name.startsWith('tool')).map(section => section.name)

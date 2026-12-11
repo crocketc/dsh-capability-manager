@@ -625,6 +625,7 @@ function apply(ctx) {
           title(showActual ? '首请求注入明细 · 实际' : '首请求注入明细 · 估算', '分项 token 按插件统计范围内的注入内容估算，技能按目录条目计量。预算排除用户消息、会话历史和工作区指令。服务商报告输入量按服务商口径计量整次请求，范围更大，两个数值可能不同，不应相加。'),
           h('button', { type: 'button', className: 'dcm-button', onClick: () => dispatchRecordSelection({ type: 'toggle-view' }) }, showActual ? '查看预算' : '查看实际')),
         displayedActual && h('small', { className: 'dcm-caption' }, [
+          data.presets.find(row => row.id === displayedActual.presetId)?.name ?? displayedActual.presetId,
           displayedActual.workspaceName ?? data.workspaces.find(row => row.id === displayedActual.workspaceId)?.name ?? displayedActual.workspaceId,
           [displayedActual.provider, displayedActual.model].filter(Boolean).join(' / '),
           displayedActual.inputTokens == null ? '' : `服务商报告输入 ${n(displayedActual.inputTokens)} tok`,

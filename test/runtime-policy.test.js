@@ -74,6 +74,48 @@ test('a disabled scoped tool is absent from declarations and execution only in t
   assert.equal(ctx.tools.executable('local-tool', other)?.name, 'local-tool')
 })
 
+test('records the first request of a resumed blank session and freezes its effective preset', async t => {
+  for (const preset of ['ptc', 'standard']) {
+    await t.test(preset, async t => {
+      const { agent, ctx, handlers, post } = await runtime(t, { preset })
+      const events = [{ type: 'session/end-seed', seq: 0, data: {} }]
+      if (preset !== 'ptc') events.push({ type: 'agent-preset/selected', seq: 1, data: { agentPreset: preset } })
+      const session = agent.session = {
+        id: 'session-blank-first-request',
+        header: { agentPreset: 'ptc', isSeeded: false },
+        requestHeader: () => events.find(event => event.type === 'request/header'),
+        ownEvents: () => events,
+      }
+      handlers.get('agent/created')({ agent, source: 'resume' })
+      if (preset !== 'ptc') handlers.get('agent-preset/selected')(session.id)
+      const tools = [{ name: 'lookup', parameters: { type: 'object' } }]
+      await handlers.get('system-prompt/assemble')(null, { scope: agent, signal: new AbortController().signal,
+        toolStep: { declares: () => true } }, async () => ({ tools, sections: [] }))
+      events.push({ type: 'step/start', seq: 2, data: { turn: 1, step: 1 } })
+      events.push({ type: 'request/header', seq: 3, data: { reason: 'initial', header: { tools } } })
+      handlers.get('session/event')(session, events.at(-1))
+      ctx.agentPresets.composedPreset = () => 'cordis'
+      events.push({ type: 'assistant/message', seq: 4, data: { turn: 1, step: 1 } })
+      handlers.get('session/event')(session, events.at(-1))
+      const { actual } = await (await post({ action: 'actual', sessionId: session.id })).json()
+      assert.equal(actual?.presetId, preset)
+      assert.deepEqual(actual?.budget.toolNames, ['lookup'])
+    })
+  }
+})
+
+test('does not start managing inherited or already-requested sessions when they resume', async t => {
+  const { agent, ctx, handlers } = await runtime(t)
+  for (const session of [
+    { header: { isSeeded: true }, requestHeader: () => undefined },
+    { header: { isSeeded: false }, requestHeader: () => ({}) },
+  ]) {
+    agent.session = session
+    handlers.get('agent/created')({ agent, source: 'resume' })
+    assert.deepEqual(ctx.tools.definitions(agent).map(tool => tool.name), ['global-tool', 'local-tool'])
+  }
+})
+
 test('skill discovery and user-invoked retrieval remain available outside model assembly', async t => {
   const { agent, ctx, handlers } = await runtime(t, { preset: 'minimal' })
   handlers.get('agent/created')({ agent, source: 'startup' })
