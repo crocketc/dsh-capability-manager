@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import manifest from '../package.json' with { type: 'json' }
 import { openPolicyStore, skillEnabled, toolEnabled } from './policy.js'
-import { applyScopedToolVisibility, applySkillCatalogVisibility, canManageTool, hasWindowsGate, inspectPreset, isSkillLoader, isWorkspaceSkill, preview, readDefinitions, textOf } from './host.js'
+import { applyScopedToolVisibility, applySkillCatalogVisibility, canManageTool, hasWindowsGate, inspectPreset, isSkillLoader, isWorkspaceSkill, preview, readDefinitions, skillDirectory, textOf } from './host.js'
 import { quoteMonthly } from './pricing.js'
 import { formatBudget, readInitial, sdkDeclarations } from './accounting.js'
 import { importSkill, searchSkills } from './discovery.js'
@@ -14,6 +14,7 @@ import { resolveToolSources, sourceForDefinition } from './tool-sources.js'
 import { activeManager, resolveToolManagerPolicy } from './tool-manager-policy.js'
 import { activeModuleEntries } from './active-modules.js'
 import { budgetSnapshots } from './budget-snapshots.js'
+import { showFolder } from './focus-folder.js'
 
 export const name = 'dsh-capability-manager'
 export const inject = ['connection', 'loader', 'agentPresets', 'agents', 'workspaceRegistry', 'skills', 'tools', 'systemPrompt', 'agentDefaultModel', 'llm', 'pluginManager', 'workingDirectory']
@@ -292,7 +293,7 @@ export async function apply(ctx) {
     if (body.presetId && !preset) throw makeError('所选 Agent 预设不存在')
     const policy = store.get(presetId)
     const actual = reviewRecord(body.sessionId, workspaceId, allWorkspaces)
-    const shell = { presets, presetId, workspaces, workspaceId, policy, toolRegistryRevision }
+    const shell = { presets, presetId, workspaces, workspaceId, policy, toolRegistryRevision, windowsFolders: process.platform === 'win32' }
     if (!preset?.available) {
       if (save) throw makeError(preset?.reason ?? '当前没有可用的 Agent 预设')
       return { ...shell, actual: await actual, tools: [], skills: [], budget: null, savedBudget: null,
@@ -405,6 +406,18 @@ export async function apply(ctx) {
       try { body = JSON.parse(data) } catch { throw makeError('无效的 JSON 请求') }
       if (!body || typeof body !== 'object') throw makeError('无效的请求数据')
       if (body.action === 'catalog-revision') return Response.json({ revision: toolRegistryRevision })
+      if (body.action === 'show-folder' && process.platform === 'win32') {
+        const workspace = body.workspaceId && ctx.workspaceRegistry.get(body.workspaceId)
+        if (body.workspaceId && !workspace) throw makeError('工作区不存在')
+        const directory = await usingPreset(ctx, body.presetId, async scope => {
+          const cwd = body.group === 'workspace' ? workspace?.path ?? process.cwd() : undefined
+          const skills = await ctx.skills.list({ scope, cwd })
+          const skill = skills.find(item => item.name === body.name && isWorkspaceSkill(item) === (body.group === 'workspace'))
+          return skill && skillDirectory(skill)
+        })
+        if (!directory || directory !== body.directory) throw makeError('技能目录已变化，请刷新')
+        return Response.json(await showFolder(directory, ctx.get?.('sessionController'), request.signal))
+      }
       if (body.action === 'actual') return Response.json({ actual: await reviewRecord(body.sessionId, body.workspaceId) })
       if (body.action === 'snapshot') {
         const presetId = body.presetId || ctx.agentPresets.defaultId

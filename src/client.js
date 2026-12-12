@@ -521,9 +521,29 @@ function apply(ctx) {
       return () => clearTimeout(timer)
     }, [feedback, busy, budgetStatus, load, presetId, workspaceId, changed, draft])
 
-    async function openFolder(directory) {
+    const [openingFolder, setOpeningFolder] = useState(null)
+    async function openFolder(row) {
+      if (openingFolder) return
+      const { directory, name, group } = row
+      setOpeningFolder(directory)
+      try {
+        await activateFolder({ directory, name, group })
+      } finally {
+        setOpeningFolder(null)
+      }
+    }
+
+    async function activateFolder({ directory, name, group }) {
       setFolderMessage('')
       try {
+        if (data.windowsFolders) {
+          const shown = await request('show-folder', { directory, name, group, presetId, workspaceId })
+          if (shown.focused) return
+          if (!shown.fallback) {
+            setFolderMessage('已请求打开目录，请在任务栏查看资源管理器')
+            return
+          }
+        }
         const result = await ctx.remote.session.openWorkspacePath({ path: directory })
         if (result?.ok || result?.opened) return
       } catch { /* Web hosts may lack the desktop bridge. */ }
@@ -782,7 +802,7 @@ function apply(ctx) {
           ? h(Hint, { className: 'dcm-tokens' + (state === 'included' ? '' : ' dim'), text: cost }, `≈${n(row.tokens)} tok`)
           : h('span', { className: 'dcm-tokens' },
             row.directory && h('button', { className: 'dcm-folder', type: 'button', title: '打开技能文件夹\n' + row.directory,
-              'aria-label': '打开技能文件夹 ' + row.name, onClick: () => openFolder(row.directory) }, '↗'),
+              'aria-label': '打开技能文件夹 ' + row.name, disabled: !!openingFolder, onClick: () => openFolder(row) }, openingFolder === row.directory ? '…' : '↗'),
             `≈${n(row.tokens)} tok`),
         kind === 'tool' && (row.fixed || row.available === false)
           ? h(Hint, { className: 'dcm-fixed ' + state, text: [toolStatus, explanation].filter(Boolean).join('\n') }, toolStatus)

@@ -31,6 +31,12 @@ export function canManageTool(definition, registration, windowsGate) {
   return !definition.deferLoading && !registration?.when && !(windowsGate && isWindowsTool(definition.name))
 }
 
+export function skillDirectory(skill) {
+  const directory = skill.resourceBase?.kind === 'directory' ? skill.resourceBase.path
+    : skill.path && (skill.path.startsWith('/') ? posix.dirname(skill.path) : dirname(skill.path))
+  return directory && isAbsolute(directory) ? directory : undefined
+}
+
 export function isWorkspaceSkill(skill) {
   return skill.source?.startsWith('project-') === true
 }
@@ -322,8 +328,6 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
     && (ptc ? sdkTools.includes('skill') : schemas.some(schema => schema.name === 'skill'))
   const skillRows = [...skills, ...(facts.overridden ?? [])].map((skill, index) => {
     const shadowed = index >= skills.length
-    const directory = skill.resourceBase?.kind === 'directory' ? skill.resourceBase.path
-      : skill.path && (skill.path.startsWith('/') ? posix.dirname(skill.path) : dirname(skill.path))
     const workspace = isWorkspaceSkill(skill)
     const modelInvocable = skill.invocation?.modelInvocable !== false
     const available = modelInvocable && skillInRequest
@@ -334,7 +338,7 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
     return {
       name: skill.name, description: skill.description, group: workspace ? 'workspace' : 'global',
       source: skill.source, workspace, available, shadowed,
-      directory: directory && isAbsolute(directory) ? directory : undefined,
+      directory: skillDirectory(skill),
       reason: shadowed ? '当前工作区同名技能优先，共享启用开关' : reason,
       defaultEnabled: available && !policy.importedSkills.includes(skill.name), enabled: available && skillEnabled(policy, skill.name),
       tokens: line && !shadowed ? estimateTextTokens(line) : 0, line,
