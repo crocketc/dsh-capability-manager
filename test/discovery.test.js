@@ -32,6 +32,7 @@ test('import validates content, awaits policy callback, then atomically publishe
   const result = await importSkill({ source: 'skills.sh', repository: 'owner/repo', path: 'safe-skill' }, parent, async name => {
     assert.equal(name, 'safe-skill');
     await assert.rejects(readFile(join(parent, name, 'SKILL.md')));
+    assert.deepEqual(await readdir(parent), [], 'staging must stay outside the skill scanner')
     published = true;
   });
   assert.equal(published, true);

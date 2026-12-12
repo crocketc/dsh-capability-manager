@@ -233,6 +233,7 @@ function apply(ctx) {
     const feedbackTimer = useRef(null)
     const refreshGeneration = useRef(0)
     const searchSeq = useRef(0)
+    const importContext = useRef(0)
     const updateInFlight = useRef(false)
     const updateController = useRef(null)
     const sessions = useSessions(state => state)
@@ -495,8 +496,8 @@ function apply(ctx) {
     }
 
     useEffect(() => {
+      importContext.current++
       setFeedback(null)
-      setDiscoveryError('')
       setFolderMessage('')
     }, [workspaceId, presetId, skillGroup, target, skillSource, discoverQuery])
 
@@ -549,16 +550,17 @@ function apply(ctx) {
     }, [skillSource])
 
     async function importSkill(selection) {
-      const generation = searchSeq.current
+      const generation = importContext.current
       setBusy(true); setError(''); setDiscoveryError(''); setFeedback(null)
       try {
         const result = await request('import', { selection, workspaceId: data?.workspaceId, target })
-        if (searchSeq.current === generation) {
-          setFeedback({ name: result.name, group: target, pending: true,
-            deadline: Date.now() + 10000, message: '正在更新技能列表…' })
-        }
+        if (generation !== importContext.current) return
+        setFeedback({ name: result.name, group: target, pending: true,
+          deadline: Date.now() + 10000, message: '正在更新技能列表…' })
         await load({ presetId: data?.presetId, workspaceId: data?.workspaceId, ...(changed ? { draft } : {}) })
-      } catch (err) { setDiscoveryError(err.message || String(err)) }
+      } catch (err) {
+        if (generation === importContext.current) setDiscoveryError(err.message || String(err))
+      }
       finally { setBusy(false) }
     }
 
@@ -716,7 +718,7 @@ function apply(ctx) {
     const toolGroups = ['builtin', 'plugin', 'mcp', 'unknown']
     const toolPanel = h('section', { className: 'dcm-card dcm-list' }, h('div', { className: 'dcm-listhead' }, h('h2', null, '工具'),
       tabs(toolGroups.map(group => [group, labelGroup(group)]), activeToolGroup, setToolGroup),
-      h(Hint, { className: 'dcm-total', text: [
+      h(Hint, { className: 'dcm-summary', text: [
         labelGroup(activeToolGroup), ...Object.entries(labels).map(([key, label]) => `${label}    ${counts[key]} 项`),
         `合计    ${counts.all} 项`, '根据当前预设及配置估算',
       ].join('\n') }, `${counts.included} / ${counts.all} 进入首请求 ⓘ`)),
@@ -783,7 +785,7 @@ function apply(ctx) {
             `≈${n(row.tokens)} tok`),
         kind === 'tool' && (row.fixed || row.available === false)
           ? h(Hint, { className: 'dcm-fixed ' + state, text: [toolStatus, explanation].filter(Boolean).join('\n') }, toolStatus)
-            : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy || !budgetReady || !sameScope, title: toolStatus ?? row.reason, onClick: () => toggle(kind, row) }, h('span')))
+            : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy || !budgetReady || !sameScope, title: kind === 'tool' && !row.enabled ? '不进首请求，当前预设已关闭' : toolStatus ?? row.reason, onClick: () => toggle(kind, row) }, h('span')))
     }
   }
 
@@ -876,6 +878,7 @@ function apply(ctx) {
 .dcm .dcm-pop{position:fixed;z-index:9999;width:min(245px,94vw);padding:10px 13px;border:1px solid var(--line);background:Canvas;color:CanvasText;font-size:12px;line-height:1.65;font-weight:400;text-align:left;white-space:pre-line;overflow-wrap:anywhere;border-radius:8px;box-shadow:0 6px 24px #13294526;pointer-events:none}
 .dcm-pop::first-line{font-weight:650}
 .dcm-fixed{justify-self:end}
+.dcm-fixed.excluded{color:#64748b}
 .dcm-fixed.included{color:#15803d}
 .dcm-fixed.demand,.dcm-folder{color:#2563eb}
 .dcm-fixed.conditional{color:#b45309}
@@ -888,7 +891,7 @@ function apply(ctx) {
 .dcm-discovery-error.success{background:#eefaf1;border-color:#b8e5bf;color:#166534}
 .dcm-discovery-error.pending{background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8}
 .dcm-discovery-error.warning{background:#fffbeb;border-color:#fde68a;color:#92400e}
-@media(prefers-color-scheme:dark){.dcm-fixed.included{color:#63d699}.dcm-fixed.demand{color:#80b2ff}.dcm-fixed.conditional{color:#ffb361}}
+@media(prefers-color-scheme:dark){.dcm-fixed.excluded{color:#afbed4}.dcm-fixed.included{color:#63d699}.dcm-fixed.demand{color:#80b2ff}.dcm-fixed.conditional{color:#ffb361}}
 .dcm-discover{display:flex;flex:1;min-height:0;flex-direction:column}
 .dcm-discovery-error{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid #f0c4bf;border-radius:7px;background:#fff0ee;color:#9c2f26;font-size:11px;line-height:1.35}
 .dcm-discovery-error button{flex:none;border:0;background:transparent;color:inherit;font-size:16px;line-height:1;cursor:pointer}

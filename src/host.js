@@ -207,6 +207,7 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, pre
   }
   const editableNames = new Set(defaults.filter(tool => canManageTool(tool, registrations?.get(tool.name), windowsGate)).map(tool => tool.name))
   const windowsReasons = new Map()
+  const onDemandNames = new Set()
   const requestableNames = new Set(defaults.filter(tool => {
     if (conditionalNames.has(tool.name) || excludedNames.has(tool.name)) return false
     if (!windowsGate || !isWindowsTool(tool.name)) return true
@@ -217,6 +218,7 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, pre
     }
     const lazy = windowsSettings.lazyTools !== false
     const gateway = tool.name === 'windows_desktop'
+    if (lazy && !gateway) onDemandNames.add(tool.name)
     windowsReasons.set(tool.name, lazy
       ? gateway ? '这是 Windows 工具按需暴露的入口' : '通过 windows_desktop 按需提供'
       : gateway ? 'Windows 工具直接暴露，无需按需入口' : '已获默认授权，Windows 工具直接暴露给模型')
@@ -233,7 +235,7 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, pre
   const overridden = projectNames.size
     ? (await ctx.skills.list({ scope })).filter(skill => !isWorkspaceSkill(skill) && projectNames.has(skill.name))
     : []
-  return { overridden, legacy, defaults, requestableNames, editableNames, conditionalNames, windowsReasons, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
+  return { overridden, onDemandNames, legacy, defaults, requestableNames, editableNames, conditionalNames, windowsReasons, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
 }
 
 export async function preview(ctx, facts, policy, _globalDefinitions, declarations, sources) {
@@ -273,7 +275,7 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
       sourceEvidence: sourceInfo.evidence, loaded: inPreset, requestable,
       requestState: conditional ? 'conditional' : requestable ? 'included' : 'excluded',
       available, conditional, defaultEnabled: inPreset && nativeNames.has(tool.name) && !conditional, enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
-      onDemand: !conditional && (managed?.onDemand ?? facts.windowsReasons?.get(tool.name)?.includes('按需提供')),
+      onDemand: !conditional && (managed?.onDemand ?? facts.onDemandNames?.has(tool.name)),
       reason: conditional ? (facts.toolManagerPolicy?.conditionalNames?.has(tool.name)
         ? '无法确认工具管理插件的策略' : '需要实时会话条件才能判断')
         : managed?.reason ?? facts.windowsReasons?.get(tool.name) ?? (available ? undefined : inPreset
@@ -321,7 +323,7 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
   const skillRows = [...skills, ...(facts.overridden ?? [])].map((skill, index) => {
     const shadowed = index >= skills.length
     const directory = skill.resourceBase?.kind === 'directory' ? skill.resourceBase.path
-      : skill.path && (skill.path.startsWith('/') ? posix : { dirname }).dirname(skill.path)
+      : skill.path && (skill.path.startsWith('/') ? posix.dirname(skill.path) : dirname(skill.path))
     const workspace = isWorkspaceSkill(skill)
     const modelInvocable = skill.invocation?.modelInvocable !== false
     const available = modelInvocable && skillInRequest

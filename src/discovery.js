@@ -188,7 +188,7 @@ export async function importSkill(selection, destination, beforePublish = async 
   if (!metadata) fail('SKILL.md 必须包含有效的 name 和 description');
   const parent = resolve(destination);
   await mkdir(parent, { recursive: true });
-  const staging = await mkdtemp(join(parent, '.dsh-skill-staging-'));
+  const staging = await mkdtemp(join(parent, '..', '.dsh-skill-staging-'));
   const target = join(parent, metadata.name);
   try {
     for (const entry of entries) {
