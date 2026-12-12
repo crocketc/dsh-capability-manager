@@ -2,7 +2,7 @@ window.__ModuleLoader__.load({ id: '@crocketc/dsh-capability-manager', factory(r
 const React = require('react')
 
 /** Browser entry for the Agent Capability Manager panel. */
-const inject = ['slots', 'pluginNavigation']
+const inject = ['slots', 'pluginNavigation', 'remote', 'remote.session']
 
 const ID = 'dsh-capability-manager'
 const PACKAGE_NAME = '@crocketc/dsh-capability-manager'
@@ -524,7 +524,8 @@ function apply(ctx) {
     async function openFolder(directory) {
       setFolderMessage('')
       try {
-        if ((await ctx.remote?.session?.openWorkspacePath({ path: directory }))?.ok) return
+        const result = await ctx.remote.session.openWorkspacePath({ path: directory })
+        if (result?.ok || result?.opened) return
       } catch { /* Web hosts may lack the desktop bridge. */ }
       try {
         await navigator.clipboard.writeText(directory)
