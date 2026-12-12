@@ -97,3 +97,17 @@ test('a manual-only skill is visible, locked off and absent from the request bud
   assert.equal(result.categoryCounts.skill, 0)
   assert.equal(result.measured.prompt.skillCatalogTokens, 0)
 })
+
+test('a project override keeps both directories visible but contributes only once', async () => {
+  const ctx = contextFor([skillLoader])
+  const base = { ...discoveredSkills[0], path: '/global/a/SKILL.md' }
+  ctx.skills.list = async ({ cwd }) => cwd
+    ? [{ ...base, source: 'project-dsh', path: '/project/a/SKILL.md' }] : [base]
+  const facts = await inspectPreset(ctx, {}, '/project')
+  const result = await preview(ctx, facts, {
+    disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [],
+  }, [], sdkDeclarations)
+  assert.deepEqual(result.skills.map(row => row.directory), ['/project/a', '/global/a'])
+  assert.equal(result.categoryCounts.skill, 1)
+  assert.match(result.skills[1].reason, /优先/)
+})

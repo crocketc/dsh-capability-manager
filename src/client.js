@@ -10,7 +10,7 @@ const ENDPOINT = '/api/dsh-capability-manager'
 const MARKET_CAPABILITIES_PATH = '/dsh-market/api/v1/capabilities'
 const MARKET_UPDATES_PATH = '/dsh-market/api/v1/updates'
 const MARKET_OPERATIONS_PATH = '/dsh-market/api/v1/operations'
-const PLUGIN_VERSION = '0.4.1'
+const PLUGIN_VERSION = '0.5.0'
 const WORKSPACE_VIEW_PERSIST_KEY = 'dsh.workspace.view.v5'
 const ARCHIVED_FILTERS = new Set(['default', 'show', 'only'])
 const categories = [
@@ -124,6 +124,30 @@ function apply(ctx) {
   const h = React.createElement
   const { useCallback, useEffect, useReducer, useRef, useState } = React
 
+  const labels = { included: '进入首请求', demand: '按需加载', excluded: '不进首请求', conditional: '待确定' }
+  function statusOf(row) {
+    if (row.conditional) return 'conditional'
+    if (row.enabled) return 'included'
+    return row.onDemand ? 'demand' : 'excluded'
+  }
+
+  function Hint({ text, className, children }) {
+    const [position, setPosition] = useState(null)
+    function show(event) {
+      const rect = event.currentTarget.getBoundingClientRect()
+      const top = rect.bottom < window.innerHeight - 180
+      setPosition({
+        left: Math.max(6, Math.min(rect.right - 245, window.innerWidth - 255)),
+        ...(top ? { top: rect.bottom + 5 } : { bottom: window.innerHeight - rect.top + 5 }),
+      })
+    }
+    const hide = () => setPosition(null)
+    return h('span', { className: 'dcm-hint ' + className, tabIndex: 0, 'aria-label': text,
+      onMouseEnter: show, onMouseLeave: hide, onFocus: show, onBlur: hide,
+      onKeyDown: event => { if (event.key === 'Escape') hide() } },
+      children, position && h('span', { className: 'dcm-pop', role: 'tooltip', style: position }, text))
+  }
+
   function request(action, payload = {}, signal) {
     return fetch(ENDPOINT, {
       method: 'POST',
@@ -198,6 +222,8 @@ function apply(ctx) {
     const [discoverQuery, setDiscoverQuery] = useState('')
     const [discoveryError, setDiscoveryError] = useState('')
     const [results, setResults] = useState([])
+    const [feedback, setFeedback] = useState(null)
+    const [folderMessage, setFolderMessage] = useState('')
     const [target, setTarget] = useState('global')
     const [searching, setSearching] = useState(false)
     const seq = useRef(0)
@@ -468,6 +494,45 @@ function apply(ctx) {
       finally { setBusy(false) }
     }
 
+    useEffect(() => {
+      setFeedback(null)
+      setDiscoveryError('')
+      setFolderMessage('')
+    }, [workspaceId, presetId, skillGroup, target, skillSource, discoverQuery])
+
+    useEffect(() => {
+      if (!feedback?.pending) return
+      if (data?.skills?.some(row => row.name === feedback.name && row.group === feedback.group)) {
+        const place = feedback.group === 'workspace' ? '当前工作区技能' : '全局技能'
+        setFeedback({ message: `已导入 ${feedback.name} 到${place}` })
+        return
+      }
+      const timer = setTimeout(() => {
+        setFeedback({ warning: true, message: '技能文件已写入，DSH 暂未识别，请刷新重试' })
+      }, Math.max(0, feedback.deadline - Date.now()))
+      return () => clearTimeout(timer)
+    }, [feedback, data])
+
+    useEffect(() => {
+      if (!feedback?.pending || busy || budgetStatus !== 'ready') return
+      const timer = setTimeout(() => load({ presetId, workspaceId, refresh: true,
+        ...(changed ? { draft } : {}) }), 1300)
+      return () => clearTimeout(timer)
+    }, [feedback, busy, budgetStatus, load, presetId, workspaceId, changed, draft])
+
+    async function openFolder(directory) {
+      setFolderMessage('')
+      try {
+        if ((await ctx.remote?.session?.openWorkspacePath({ path: directory }))?.ok) return
+      } catch { /* Web hosts may lack the desktop bridge. */ }
+      try {
+        await navigator.clipboard.writeText(directory)
+        setFolderMessage('无法直接打开，已复制路径 ' + directory)
+      } catch {
+        setFolderMessage('请手动复制路径 ' + directory)
+      }
+    }
+
     const search = useCallback((query, source = skillSource) => {
       clearTimeout(debounce.current)
       setDiscoveryError('')
@@ -484,10 +549,14 @@ function apply(ctx) {
     }, [skillSource])
 
     async function importSkill(selection) {
-      setBusy(true); setError(''); setDiscoveryError(''); setNotice('')
+      const generation = searchSeq.current
+      setBusy(true); setError(''); setDiscoveryError(''); setFeedback(null)
       try {
         const result = await request('import', { selection, workspaceId: data?.workspaceId, target })
-        setNotice(`已导入 ${result.name || selection.name || selection.id || '技能'}`)
+        if (searchSeq.current === generation) {
+          setFeedback({ name: result.name, group: target, pending: true,
+            deadline: Date.now() + 10000, message: '正在更新技能列表…' })
+        }
         await load({ presetId: data?.presetId, workspaceId: data?.workspaceId, ...(changed ? { draft } : {}) })
       } catch (err) { setDiscoveryError(err.message || String(err)) }
       finally { setBusy(false) }
@@ -503,7 +572,9 @@ function apply(ctx) {
     const supportsSkills = data.supportsSkills === true
     const activeSkillGroup = !supportsSkills && skillGroup === 'discover' ? 'global' : skillGroup
     const skillTab = (data.skills || []).filter(row => row.group === activeSkillGroup)
-    const tools = toolTab.filter(row => matches(row, toolQuery, toolStatus))
+    const counts = { all: toolTab.length, included: 0, demand: 0, excluded: 0, conditional: 0 }
+    for (const row of toolTab) counts[statusOf(row)]++
+    const tools = toolTab.filter(row => (toolStatus === 'all' || statusOf(row) === toolStatus) && matches(row, toolQuery, 'all'))
     const skills = skillTab.filter(row => matches(row, skillQuery, skillStatus))
     const displayedActual = showActual ? currentRecord?.actual : undefined
     const budgetReady = budgetStatus === 'ready'
@@ -532,9 +603,11 @@ function apply(ctx) {
         h('small', { className: 'dcm-currency-code' }, data.pricing.currency))
     const validGitHubRepository = value => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/.test(value)
       || /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+(?:\/tree\/.+)?\/?$/.test(value)
-    const discoveryFeedback = discoveryError && h('div', { className: 'dcm-discovery-error', role: 'alert' },
-      h('span', null, discoveryError),
-      h('button', { type: 'button', onClick: () => setDiscoveryError(''), 'aria-label': '关闭错误提示', title: '关闭错误提示' }, '×'))
+    const discoveryFeedback = (discoveryError || feedback) && h('div', {
+      className: 'dcm-discovery-error' + (discoveryError ? '' : feedback.warning ? ' warning' : feedback.pending ? ' pending' : ' success'),
+      role: discoveryError ? 'alert' : 'status' },
+      h('span', null, discoveryError || feedback.message),
+      h('button', { type: 'button', onClick: () => { setDiscoveryError(''); setFeedback(null) }, 'aria-label': '关闭提示', title: '关闭提示' }, '×'))
     function searchDiscovery(value, source = skillSource) {
       if (source === 'github' && value.trim() && !validGitHubRepository(value.trim())) {
         clearTimeout(debounce.current)
@@ -643,15 +716,22 @@ function apply(ctx) {
     const toolGroups = ['builtin', 'plugin', 'mcp', 'unknown']
     const toolPanel = h('section', { className: 'dcm-card dcm-list' }, h('div', { className: 'dcm-listhead' }, h('h2', null, '工具'),
       tabs(toolGroups.map(group => [group, labelGroup(group)]), activeToolGroup, setToolGroup),
-      h('span', null, `${toolTab.filter(x => x.enabled).length} / ${toolTab.length} 已启用`)),
-      h('div', { className: 'dcm-filter' }, h('input', { type: 'search', value: toolQuery, placeholder: '搜索名称、说明或来源', onChange: e => setToolQuery(e.target.value), 'aria-label': '搜索工具' }), statusFilter(toolStatus, setToolStatus)),
+      h(Hint, { className: 'dcm-total', text: [
+        labelGroup(activeToolGroup), ...Object.entries(labels).map(([key, label]) => `${label}    ${counts[key]} 项`),
+        `合计    ${counts.all} 项`, '根据当前预设及配置估算',
+      ].join('\n') }, `${counts.included} / ${counts.all} 进入首请求 ⓘ`)),
+      h('div', { className: 'dcm-filter' }, h('input', { type: 'search', value: toolQuery, placeholder: '搜索名称、说明或来源', onChange: e => setToolQuery(e.target.value), 'aria-label': '搜索工具' }), h('select', {
+        value: toolStatus, onChange: event => setToolStatus(event.target.value), 'aria-label': '按首请求状态筛选',
+      }, Object.entries({ all: '全部状态', ...labels }).map(([key, label]) =>
+        h('option', { key, value: key }, `${label}（${counts[key]}）`)))),
       h('div', { className: 'dcm-scroll', role: 'region', 'aria-label': '工具列表' }, tools.length ? tools.map(row => itemRow(row, 'tool')) : empty('没有符合条件的工具')))
 
     const skillContent = activeSkillGroup === 'discover' ? h('div', { className: 'dcm-discover' }, h('div', { className: 'dcm-filter' }, h('select', { value: skillSource, onChange: e => { setSkillSource(e.target.value); setDiscoveryError(''); searchDiscovery(discoverQuery, e.target.value) }, 'aria-label': '发现技能来源' }, h('option', { value: 'skills.sh' }, 'skills.sh'), h('option', { value: 'github' }, 'GitHub 仓库')), h('input', { type: 'search', value: discoverQuery, placeholder: skillSource === 'github' ? 'owner/repo 或公开 GitHub 仓库 URL' : '搜索技能关键词', onChange: e => { setDiscoverQuery(e.target.value); searchDiscovery(e.target.value) }, 'aria-label': skillSource === 'github' ? '输入 GitHub 仓库' : '搜索技能关键词' })), discoveryFeedback, h('div', { className: 'dcm-target' }, h('span', null, '导入到'), h('select', { value: target, onChange: e => setTarget(e.target.value) }, h('option', { value: 'global' }, 'DSH 全局技能'), h('option', { value: 'workspace', disabled: !workspaceId }, '当前工作区技能'))), h('div', { className: 'dcm-scroll' }, searching ? empty('正在搜索…') : results.length ? results.map(row => h('div', { className: 'dcm-row', key: row.id }, h('div', { className: 'dcm-row-info' }, h('strong', null, row.name), h('small', null, row.description || ''), h('small', null, `${row.source || skillSource} · ${row.repository || ''}${row.path ? `/${row.path}` : ''}`)), h('button', { className: 'dcm-button', disabled: busy || !budgetReady, onClick: () => importSkill(row) }, '导入'))) : empty(skillSource === 'github' ? '输入公开 GitHub 仓库查看可导入技能' : '输入关键词搜索技能目录')))
-        : h(React.Fragment, null, h('div', { className: 'dcm-filter' }, h('input', { type: 'search', value: skillQuery, placeholder: '搜索名称、说明或来源', onChange: e => setSkillQuery(e.target.value), 'aria-label': '搜索技能' }), statusFilter(skillStatus, setSkillStatus)), h('div', { className: 'dcm-scroll', role: 'region', 'aria-label': '技能列表' }, skills.length ? skills.map(row => itemRow(row, 'skill')) : empty('没有符合条件的技能')))
+        : h(React.Fragment, null, h('div', { className: 'dcm-filter' }, h('input', { type: 'search', value: skillQuery, placeholder: '搜索名称、说明或来源', onChange: e => setSkillQuery(e.target.value), 'aria-label': '搜索技能' }), statusFilter(skillStatus, setSkillStatus)), h('div', { className: 'dcm-scroll', role: 'region', 'aria-label': '技能列表' }, skills.length ? skills.map(row => itemRow(row, 'skill')) : empty(skillTab.length ? '没有符合条件的技能' : activeSkillGroup === 'global' ? '暂无全局技能' : '当前工作区暂无技能')))
     const skillPanel = h('section', { className: 'dcm-card dcm-list' }, h('div', { className: 'dcm-listhead' }, h('h2', null, '技能'),
       tabs([['global', '全局技能'], ['workspace', '工作区技能'], ...(supportsSkills ? [['discover', '发现技能']] : [])], activeSkillGroup, setSkillGroup),
       h('span', null, `${skillTab.filter(x => x.enabled).length} / ${skillTab.length} 已启用`)),
+      folderMessage && h('div', { className: 'dcm-folder-message', role: 'status' }, folderMessage),
       skillContent)
 
     return h('main', { className: 'dcm' }, h(Style), heading, error ? h('div', { className: 'dcm-error', role: 'alert' }, error) : null, notice ? h('div', { className: 'dcm-notice', role: 'status' }, notice) : null,
@@ -686,17 +766,23 @@ function apply(ctx) {
     function empty(text) { return h('p', { className: 'dcm-empty', role: 'status' }, text) }
     function itemRow(row, kind) {
       const provider = kind === 'tool' ? row.provider || row.source || '来源未知' : row.source
-      const toolStatus = kind === 'tool'
-        ? row.requestState === 'conditional' ? '由请求条件决定' : row.requestable ? '预计进入首请求' : '当前不进入首请求'
-        : undefined
+      const state = statusOf(row)
+      const toolStatus = kind === 'tool' ? labels[state] : undefined
+      const explanation = row.fixed ? 'PTC 固定执行入口，当前预设不可关闭' : row.reason
+      const cost = `工具声明估算约 ${n(row.tokens)} tok，当前${state === 'included' ? '已' : '未'}计入首请求预算`
       return h('div', { className: 'dcm-row', key: `${kind}:${row.name}` },
         h('div', { className: 'dcm-row-info' },
           h('div', { className: 'dcm-row-title' }, h('strong', { title: row.name }, row.name), provider ? h('small', { className: 'dcm-source', title: provider }, provider) : null),
           h('small', { title: row.description || '' }, row.description || '无说明'),
           kind === 'skill' && row.reason ? h('small', { className: 'dcm-source-status' }, row.reason) : null),
-        h('span', { className: 'dcm-tokens' }, `≈${n(row.tokens)} tok`),
-        row.fixed ? h('span', { className: 'dcm-fixed', title: toolStatus }, '始终启用')
-          : kind === 'tool' && row.available === false ? h('span', { className: 'dcm-fixed', title: row.reason || toolStatus }, row.conditional ? '由会话决定' : row.defaultEnabled ? '默认进首请求' : '默认不进首请求')
+        kind === 'tool'
+          ? h(Hint, { className: 'dcm-tokens' + (state === 'included' ? '' : ' dim'), text: cost }, `≈${n(row.tokens)} tok`)
+          : h('span', { className: 'dcm-tokens' },
+            row.directory && h('button', { className: 'dcm-folder', type: 'button', title: '打开技能文件夹\n' + row.directory,
+              'aria-label': '打开技能文件夹 ' + row.name, onClick: () => openFolder(row.directory) }, '↗'),
+            `≈${n(row.tokens)} tok`),
+        kind === 'tool' && (row.fixed || row.available === false)
+          ? h(Hint, { className: 'dcm-fixed ' + state, text: [toolStatus, explanation].filter(Boolean).join('\n') }, toolStatus)
             : h('button', { type: 'button', role: 'switch', className: `dcm-switch ${row.enabled ? 'on' : ''}`, 'aria-checked': !!row.enabled, 'aria-label': `${row.enabled ? '关闭' : '启用'} ${row.name}`, disabled: row.available === false || busy || !budgetReady || !sameScope, title: toolStatus ?? row.reason, onClick: () => toggle(kind, row) }, h('span')))
     }
   }
@@ -785,6 +871,24 @@ function apply(ctx) {
 .dcm-tabs{display:flex;gap:12px;padding:4px 9px;border-bottom:1px solid var(--line);overflow:auto;flex:none}
 .dcm-tabs button{border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);padding:4px 1px;white-space:nowrap;font-size:11px}
 .dcm-tabs button.active{color:var(--accent);border-color:var(--accent);font-weight:600}
+.dcm-hint{cursor:help}
+.dcm-hint:hover,.dcm-hint:focus{text-decoration:underline dashed;text-underline-offset:3px}
+.dcm .dcm-pop{position:fixed;z-index:9999;width:min(245px,94vw);padding:10px 13px;border:1px solid var(--line);background:Canvas;color:CanvasText;font-size:12px;line-height:1.65;font-weight:400;text-align:left;white-space:pre-line;overflow-wrap:anywhere;border-radius:8px;box-shadow:0 6px 24px #13294526;pointer-events:none}
+.dcm-pop::first-line{font-weight:650}
+.dcm-fixed{justify-self:end}
+.dcm-fixed.included{color:#15803d}
+.dcm-fixed.demand,.dcm-folder{color:#2563eb}
+.dcm-fixed.conditional{color:#b45309}
+.dcm-tokens.dim{opacity:.8}
+.dcm-row:has(.dcm-hint){grid-template-columns:minmax(0,1fr) auto 62px}
+.dcm-row .dcm-switch{justify-self:end}
+.dcm-folder{background:none;border:0;padding:0 5px;cursor:pointer;font-size:16px!important;color:var(--muted)}
+.dcm-folder:hover{background:#dbeafe;color:#2563eb;border-radius:4px}
+.dcm-folder-message{padding:6px;overflow-wrap:anywhere;user-select:text;font-size:11px}
+.dcm-discovery-error.success{background:#eefaf1;border-color:#b8e5bf;color:#166534}
+.dcm-discovery-error.pending{background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8}
+.dcm-discovery-error.warning{background:#fffbeb;border-color:#fde68a;color:#92400e}
+@media(prefers-color-scheme:dark){.dcm-fixed.included{color:#63d699}.dcm-fixed.demand{color:#80b2ff}.dcm-fixed.conditional{color:#ffb361}}
 .dcm-discover{display:flex;flex:1;min-height:0;flex-direction:column}
 .dcm-discovery-error{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid #f0c4bf;border-radius:7px;background:#fff0ee;color:#9c2f26;font-size:11px;line-height:1.35}
 .dcm-discovery-error button{flex:none;border:0;background:transparent;color:inherit;font-size:16px;line-height:1;cursor:pointer}

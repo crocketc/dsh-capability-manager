@@ -92,6 +92,7 @@ export async function apply(ctx) {
     inventoryByPreset.clear()
     if (resetScans) packageScans = new Map()
   }
+  ctx.on('skills/change', () => { toolRegistryRevision++ })
   ctx.on('tools/change', () => invalidateInventory(true))
   ctx.on('plugin-manager/changed', () => invalidateInventory(true))
 
@@ -426,6 +427,7 @@ export async function apply(ctx) {
         const workspace = body.target === 'workspace' && ctx.workspaceRegistry.get(body.workspaceId)
         if (body.target !== 'global' && !workspace) throw makeError('请先选定要导入的工作区')
         const destination = workspace ? join(workspace.path, '.dsh', 'skills') : join(home, 'skills')
+        let existingName = false
         const imported = await importSkill(body.selection, destination, async skillName => {
           const all = await ctx.agentPresets.list()
           const contexts = workspace ? [workspace.path] : [undefined, ...ctx.workspaceRegistry.list().map(row => row.path)]
@@ -433,11 +435,16 @@ export async function apply(ctx) {
             await usingPreset(ctx, preset.id, async scope => {
               for (const cwd of contexts) {
                 const existing = await ctx.skills.list({ cwd, scope })
-                if (existing.some(skill => skill.name === skillName)) throw makeError('DSH 已识别到同名技能', 409)
+                const match = existing.find(skill => skill.name === skillName)
+                if (!match) continue
+                existingName = true
+                if (isWorkspaceSkill(match) === !!workspace) {
+                  throw makeError(`${workspace ? '当前工作区' : '全局技能'}中已存在 ${skillName}`, 409)
+                }
               }
             })
           }
-        }, (skillName, publish) => store.registerImport(skillName, publish))
+        }, (skillName, publish) => existingName ? publish() : store.registerImport(skillName, publish))
         toolRegistryRevision++
         return Response.json(imported)
       }

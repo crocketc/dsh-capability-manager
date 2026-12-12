@@ -810,6 +810,8 @@ test('MCP on-demand groups expose tool_find as a plugin discovery tool, not an M
   assert.deepEqual([byName.get('tool_find').group, byName.get('tool_find').provider, byName.get('tool_find').sourceEvidence],
     ['plugin', 'dsh-tool-manager', 'package-declaration'])
   assert.equal(byName.get('tool_list').requestState, 'excluded')
+  assert.equal(byName.get('helper_read').onDemand, true)
+  assert.match(byName.get('helper_read').reason, /tool_find/)
   assert.equal(byName.get('helper_read').requestState, 'excluded', 'on-demand MCP members are fetched through tool_find')
   assert.equal(state.budget.count, 2, 'todo_write and tool_find are declared in the initial native request')
 })

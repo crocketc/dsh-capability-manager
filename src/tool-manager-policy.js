@@ -163,5 +163,18 @@ export async function resolveToolManagerPolicy(ctx, scope, presetId, definitions
     else hiddenNames.delete('tool_find')
   }
 
-  return { status: 'known', hiddenNames, provider: identity.name }
+  const details = new Map()
+  const gateway = isMcp ? 'tool_find' : 'tool_list'
+  for (const name of hiddenNames) {
+    const group = groups.find(entry => entry.tools.includes(name))
+    const blocked = disabled.has(name) || group?.disabled.includes(name) || group?.loading === 'off'
+    const onDemand = !blocked && group?.loading === 'ondemand' && names.includes(gateway) && !hiddenNames.has(gateway)
+    const reason = blocked ? '管理插件已禁用此工具' : onDemand
+      ? `模型可通过 ${gateway} 按需发现此工具` : '当前管理策略未提供此工具'
+    details.set(name, { onDemand, reason: [
+      reason, `管理插件  ${identity.name}`, group && `所属分组  ${group.name}`,
+      `加载模式  ${isMcp ? 'MCP' : '默认'}`,
+    ].filter(Boolean).join('\n') })
+  }
+  return { status: 'known', hiddenNames, details, provider: identity.name }
 }

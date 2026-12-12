@@ -1,3 +1,4 @@
+import { dirname, isAbsolute, posix } from 'node:path'
 import { estimateTextTokens, measureInitialRequest } from './measurement.js'
 import { reservedTools, skillEnabled, toolEnabled } from './policy.js'
 import { countRequestCapabilities, excludedRuntimeSection } from './accounting.js'
@@ -228,7 +229,11 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, pre
     .find(tool => tool.name === 'run_code') : undefined
   const supportsSkills = defaults.some(isSkillLoader)
   const skills = await ctx.skills.list({ scope, cwd })
-  return { legacy, defaults, requestableNames, editableNames, conditionalNames, windowsReasons, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
+  const projectNames = new Set(skills.filter(isWorkspaceSkill).map(skill => skill.name))
+  const overridden = projectNames.size
+    ? (await ctx.skills.list({ scope })).filter(skill => !isWorkspaceSkill(skill) && projectNames.has(skill.name))
+    : []
+  return { overridden, legacy, defaults, requestableNames, editableNames, conditionalNames, windowsReasons, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
 }
 
 export async function preview(ctx, facts, policy, _globalDefinitions, declarations, sources) {
@@ -261,13 +266,17 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
     const inPreset = defaultByName.has(tool.name)
     const available = inPreset && editableNames.has(tool.name) && !managerHidden.has(tool.name)
     const conditional = effectiveConditionalNames.has(tool.name)
+    const managed = facts.toolManagerPolicy?.details?.get(tool.name)
     const requestable = conditional ? undefined : selected.has(tool.name)
     tools.set(tool.name, {
       name: tool.name, description: tool.description, group, provider: sourceInfo.provider, source: sourceInfo.provider,
       sourceEvidence: sourceInfo.evidence, loaded: inPreset, requestable,
       requestState: conditional ? 'conditional' : requestable ? 'included' : 'excluded',
       available, conditional, defaultEnabled: inPreset && nativeNames.has(tool.name) && !conditional, enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
-      reason: available ? undefined : facts.windowsReasons?.get(tool.name) ?? (inPreset
+      onDemand: !conditional && (managed?.onDemand ?? facts.windowsReasons?.get(tool.name)?.includes('按需提供')),
+      reason: conditional ? (facts.toolManagerPolicy?.conditionalNames?.has(tool.name)
+        ? '无法确认工具管理插件的策略' : '需要实时会话条件才能判断')
+        : managed?.reason ?? facts.windowsReasons?.get(tool.name) ?? (available ? undefined : inPreset
         ? '受 DSH 门控或延迟暴露影响，无法保证开关与请求声明一致'
         : '当前预设无法单独挂载此工具'),
       tokens: estimateTextTokens(JSON.stringify(projected(tool))) + 4,
@@ -309,7 +318,10 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
   const schemas = ptc ? (runCode ? [runCode] : []) : assembly.tools
   const skillInRequest = isSkillLoader(selected.get('skill'))
     && (ptc ? sdkTools.includes('skill') : schemas.some(schema => schema.name === 'skill'))
-  const skillRows = skills.map(skill => {
+  const skillRows = [...skills, ...(facts.overridden ?? [])].map((skill, index) => {
+    const shadowed = index >= skills.length
+    const directory = skill.resourceBase?.kind === 'directory' ? skill.resourceBase.path
+      : skill.path && (skill.path.startsWith('/') ? posix : { dirname }).dirname(skill.path)
     const workspace = isWorkspaceSkill(skill)
     const modelInvocable = skill.invocation?.modelInvocable !== false
     const available = modelInvocable && skillInRequest
@@ -319,12 +331,14 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
     const line = available ? skillLine(skill) : ''
     return {
       name: skill.name, description: skill.description, group: workspace ? 'workspace' : 'global',
-      source: skill.source, workspace, available, reason,
+      source: skill.source, workspace, available, shadowed,
+      directory: directory && isAbsolute(directory) ? directory : undefined,
+      reason: shadowed ? '当前工作区同名技能优先，共享启用开关' : reason,
       defaultEnabled: available && !policy.importedSkills.includes(skill.name), enabled: available && skillEnabled(policy, skill.name),
-      tokens: line ? estimateTextTokens(line) : 0, line,
+      tokens: line && !shadowed ? estimateTextTokens(line) : 0, line,
     }
   })
-  const visibleSkills = skillRows.filter(skill => skill.enabled)
+  const visibleSkills = skillRows.filter(skill => !skill.shadowed && skill.enabled)
   if (visibleSkills.length) systemParts.push({ kind: 'skill-catalog', text: initialSkillCatalog(visibleSkills.map(skill => skill.line)) })
   const measured = measureInitialRequest({
     request: catalogRequest, promptParts: systemParts,
