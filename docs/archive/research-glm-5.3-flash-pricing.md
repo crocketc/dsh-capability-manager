@@ -7,7 +7,7 @@
 - 可以把 GLM-5.3-Flash 加入价格目录，供标准 Z.AI API 接入按 token 估算：输入 `$0.15`、缓存输入 `$0.03`、输出 `$0.50`，单位均为每百万 tokens，币种 USD。[Z.AI 官方价格表](https://docs.z.ai/guides/overview/pricing)
 - 截图显示计价模型为 `zai-coding-cn / glm-5.3-flash`。官方模型代码是 `glm-5.3-flash`；`zai-coding-cn` 是接入/服务商标识，不是另一个模型代码。[模型说明](https://docs.z.ai/guides/vlm/glm-5.3-flash)
 - 不能把上述 API 单价用于 Coding Plan。官方 Coding Plan 按 credits/points 和额度扣减；模型按输入、缓存输入、输出分别乘积分倍率，再受峰谷时段和活动规则影响，没有可直接用于插件月度 token 单价的固定现金费率。[Coding Plan 使用规则](https://docs.z.ai/devpack/overview) [API Key 与端点说明](https://docs.z.ai/devpack/notice/api-key-management)
-- 因而插件价格目录新增的是 `zai` 标准 API 的 GLM-5.3-Flash 规则。截图的 `zai-coding-cn` 仍应显示「暂无适用费率」，符合 [P0 月度费用规则](p0.md#月度费用估算) 对订阅和 Token Plan 的处理。
+- 因而插件价格目录新增的是 `zai` 标准 API 的 GLM-5.3-Flash 规则。截图的 `zai-coding-cn` 仍应显示「暂无适用费率」，符合 [P0 月度费用规则](../p0.md#月度费用估算) 对订阅和 Token Plan 的处理。
 
 ## 官方价格与缓存字段
 

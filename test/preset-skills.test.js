@@ -72,6 +72,26 @@ test('a skill-capable preset lists enabled catalog entries and omits disabled on
   assert.deepEqual(skillToolOff.categoryCounts, { tool: 0, mcp: 0, skill: 0, runCode: 1 })
 })
 
+test('preset excludedSkills are visible but absent from first-request budgets', async () => {
+  const ctx = contextFor([skillLoader], [
+    ...discoveredSkills,
+    { name: 'official-plugins', description: 'Installed official plugins.', source: 'global' },
+  ])
+  ctx.agentPresets = { readDocument: async id => ({ agentPreset: id,
+    content: "- id: tool-skill\n  name: '@deepseek-ai/dsh-tool-skill'\n  config:\n    excludedSkills: [official-plugins]\n" }) }
+  const facts = await inspectPreset(ctx, { id: 'cordis' }, undefined, undefined, undefined, 'cordis')
+  const result = await preview(ctx, facts, {
+    disabledTools: [], enabledTools: [], disabledSkills: [], enabledSkills: [], importedSkills: [],
+  }, [], sdkDeclarations)
+
+  assert.deepEqual(result.skillNames, ['release-checklist'])
+  assert.equal(result.categoryCounts.skill, 1)
+  assert.deepEqual(result.skills.map(({ name, available, enabled, reason }) => ({ name, available, enabled, reason })), [
+    { name: 'release-checklist', available: true, enabled: true, reason: undefined },
+    { name: 'official-plugins', available: false, enabled: false, reason: '当前预设已排除该技能' },
+  ])
+})
+
 test('a tool that shadows the DSH skill loader cannot add a skill catalog', async () => {
   const ctx = contextFor([{ name: 'skill', description: 'Custom tool', parameters: {} }])
   const facts = await inspectPreset(ctx, {}, undefined, undefined)

@@ -60,7 +60,7 @@ async function runtime(t, { preset = 'standard', supportsSkills = false, disable
   const store = await openPolicyStore(file)
   await store.save(preset, { disabledTools: ['global-tool', 'local-tool'], disabledSkills })
   await apply(ctx)
-  return { agent, other, ctx, home, file, handlers, denial: input => guard?.(input), post: body => route(new Request('http://localhost/plugin', {
+  return { agent, other, ctx, home, file, handlers, skillLoader, denial: input => guard?.(input), post: body => route(new Request('http://localhost/plugin', {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-capability-manager': '1' },
     body: JSON.stringify(body),
   })) }
@@ -125,7 +125,7 @@ test('skill discovery and user-invoked retrieval remain available outside model 
 })
 
 test('a disabled skill is blocked in the model catalog and tool dispatch but stays manually accessible', async t => {
-  const { agent, other, ctx, handlers, denial } = await runtime(t, {
+  const { agent, other, ctx, handlers, skillLoader, denial } = await runtime(t, {
     preset: 'standard', supportsSkills: true, disabledSkills: ['release-checklist'],
   })
   handlers.get('agent/created')({ agent, source: 'startup' })
@@ -136,8 +136,11 @@ test('a disabled skill is blocked in the model catalog and tool dispatch but sta
     assert.deepEqual((await ctx.skills.snapshot(lookup)).skills, [])
     assert.equal((await ctx.skills.get('release-checklist', lookup)).name, 'release-checklist')
   })
-  assert.ok(denial({ agent, name: 'skill', arguments: { name: 'release-checklist' } }))
-  assert.equal(denial({ agent: other, name: 'skill', arguments: { name: 'release-checklist' } }), undefined)
+  // DSH 0.3.0-rc.1 supplies the resolved definition on ToolExecution and no longer
+  // exposes ctx.tools.executable(). Keep this test on the RC1 contract.
+  delete ctx.tools.executable
+  assert.ok(denial({ agent, name: 'skill', arguments: { name: 'release-checklist' }, definition: skillLoader }))
+  assert.equal(denial({ agent: other, name: 'skill', arguments: { name: 'release-checklist' }, definition: skillLoader }), undefined)
   assert.deepEqual((await ctx.skills.snapshot({ scope: agent })).skills.map(skill => skill.name), ['release-checklist'])
 })
 

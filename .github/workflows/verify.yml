@@ -37,3 +37,29 @@ jobs:
             npm run --prefix integration/dsh-rc5-presets verify
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+      - name: Install DSH 0.3.0-rc.1 fixture
+        run: npm ci --prefix integration/dsh-0.3.0-rc1-presets
+      - name: Verify DSH 0.3.0-rc.1 request composition
+        run: npm run --prefix integration/dsh-0.3.0-rc1-presets verify
+      - name: Verify provider readiness and team defaults
+        run: |
+          $env:DCM_FETCH_OFF = '1'
+          $env:DCM_TEAM_OFF = '1'
+          npm run --prefix integration/dsh-0.3.0-rc1-presets verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify Windows MCP 0.2.19 on DSH 0.3.0-rc.1
+        run: |
+          $env:DCM_WINDOWS_LEGACY = '1'
+          foreach ($mode in 'off', 'lazy', 'direct') {
+            $env:DCM_WINDOWS_MCP_MODE = $mode
+            npm run --prefix integration/dsh-0.3.0-rc1-presets verify
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Verify Windows MCP 0.2.22 on DSH 0.3.0-rc.1
+        run: |
+          foreach ($mode in 'off', 'direct') {
+            $env:DCM_WINDOWS_MCP_MODE = $mode
+            npm run --prefix integration/dsh-0.3.0-rc1-presets verify
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

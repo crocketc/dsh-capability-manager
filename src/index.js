@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import manifest from '../package.json' with { type: 'json' }
 import { openPolicyStore, skillEnabled, toolEnabled } from './policy.js'
-import { applyScopedToolVisibility, applySkillCatalogVisibility, canManageTool, hasWindowsGate, inspectPreset, isSkillLoader, isWorkspaceSkill, preview, readDefinitions, skillDirectory, textOf } from './host.js'
+import { agentToolNames, applyScopedToolVisibility, applySkillCatalogVisibility, canManageTool, hasWindowsGate, inspectPreset, isSkillLoader, isWorkspaceSkill, preview, readDefinitions, skillDirectory, textOf } from './host.js'
 import { quoteMonthly } from './pricing.js'
 import { formatBudget, readInitial, sdkDeclarations } from './accounting.js'
 import { importSkill, searchSkills } from './discovery.js'
@@ -77,7 +77,8 @@ export async function apply(ctx) {
   })
   const removeSkillGuard = ctx.tools.guard?.(execution => {
     if (!execution.agent || execution.name !== 'skill' || typeof execution.arguments?.name !== 'string') return
-    if (!isSkillLoader(ctx.tools.executable?.('skill', execution.agent, execution.toolSet))) return
+    const definition = execution.definition ?? ctx.tools.executable?.('skill', execution.agent, execution.toolSet)
+    if (!isSkillLoader(definition)) return
     const policy = policies.get(execution.agent)
     if (policy && !skillEnabled(policy, execution.arguments.name)) return '此技能的模型调用已关闭'
   })
@@ -139,6 +140,12 @@ export async function apply(ctx) {
     const deny = availableTools.filter(tool => policy.disabledTools.includes(tool.name)
       && (view?.restrictableNames?.has(tool.name) ?? true)
       && canManageTool(tool, view?.registrations.get(tool.name), windowsGate)).map(tool => tool.name)
+    // RC1 accepts deny entries before the Web provider finishes its readiness check.
+    if (!view && ctx.tools.selectRoot) {
+      for (const name of agentToolNames) {
+        if (policy.disabledTools.includes(name) && !deny.includes(name)) deny.push(name)
+      }
+    }
     if (deny.length) {
       const releaseMask = agent.ctx.tools.restrict({ deny })
       const dispose = () => {
@@ -167,13 +174,17 @@ export async function apply(ctx) {
     const trackRequest = scope && signal && policies.has(scope) && !collected.has(scope)
       && !firstRequestAssembly.has(scope) && !scope.session?.requestHeader?.()
     const presetId = trackRequest ? ctx.agentPresets.composedPreset(scope.ctx) : undefined
+    const root = scope && ctx.tools.selectRoot?.(scope)
+    const ptcBindings = toolStep && typeof root?.bindings === 'function' ? root.bindings(scope, toolStep) : []
     const definitions = trackRequest && (toolSet?.view(scope).values()
-      ?? readDefinitions(ctx.tools, scope).filter(tool => toolStep?.declares(tool)))
+      ?? [...new Map([...readDefinitions(ctx.tools, scope).filter(tool => toolStep?.declares(tool)), ...ptcBindings]
+        .map(tool => [tool.name, tool])).values()])
     const result = await next()
     if (scope && signal && policies.has(scope)) {
-      const skill = ctx.tools.get?.('skill', scope)
-      const supportsSkills = toolSet ? isSkillLoader(toolSet.view(scope).get('skill'))
-        : toolStep && isSkillLoader(skill) && toolStep.declares(skill)
+      const skill = toolSet?.view(scope).get('skill') ?? ctx.tools.get?.('skill', scope)
+        ?? ptcBindings.find(tool => tool.name === 'skill')
+      const supportsSkills = skill === undefined ? undefined : toolSet ? isSkillLoader(skill)
+        : toolStep && isSkillLoader(skill) && (toolStep.declares(skill) || ptcBindings.some(tool => tool === skill))
       if (supportsSkills !== undefined) assembledSkills.set(scope, { signal, supportsSkills })
     }
     if (trackRequest) {

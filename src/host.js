@@ -55,6 +55,57 @@ export function readDefinitions(api, scope) {
     : [...api.getAll(scope)]
 }
 
+function yamlScalar(value) {
+  const trimmed = value.trim()
+  if (trimmed.length >= 2 && ((trimmed[0] === "'" && trimmed.at(-1) === "'")
+      || (trimmed[0] === '"' && trimmed.at(-1) === '"'))) return trimmed.slice(1, -1)
+  return trimmed
+}
+
+function excludedSkillsInPresetDocument(content) {
+  if (typeof content !== 'string') return new Set()
+  const lines = content.split(/\r?\n/)
+  const starts = lines.map((line, index) => ({ line, index, indent: line.length - line.trimStart().length }))
+    .filter(row => /^\s*-\s*id:\s*/.test(row.line))
+  const rootIndent = Math.min(...starts.map(row => row.indent), Infinity)
+  const excluded = new Set()
+  for (let rowIndex = 0; rowIndex < starts.length; rowIndex += 1) {
+    const start = starts[rowIndex]
+    if (start.indent !== rootIndent) continue
+    const end = starts.slice(rowIndex + 1).find(row => row.indent === rootIndent)?.index ?? lines.length
+    const block = lines.slice(start.index, end)
+    if (!block.some(line => /@deepseek-ai\/dsh-tool-skill/.test(line))
+        && !/^\s*-\s*id:\s*tool-skill\s*$/.test(start.line)) continue
+    for (let index = 0; index < block.length; index += 1) {
+      const match = /^(\s*)excludedSkills:\s*(.*)$/.exec(block[index])
+      if (!match) continue
+      const indent = match[1].length
+      const value = match[2].trim()
+      if (value.startsWith('[') && value.endsWith(']')) {
+        for (const name of value.slice(1, -1).split(',').map(yamlScalar).filter(Boolean)) excluded.add(name)
+      } else if (value.length === 0) {
+        for (let item = index + 1; item < block.length; item += 1) {
+          const line = block[item]
+          const itemMatch = /^(\s*)-\s+(.+?)\s*$/.exec(line)
+          if (!itemMatch) {
+            if (line.trim() && line.length - line.trimStart().length <= indent) break
+            continue
+          }
+          if (itemMatch[1].length <= indent) break
+          excluded.add(yamlScalar(itemMatch[2]))
+        }
+      }
+    }
+  }
+  return excluded
+}
+
+async function excludedSkillsForPreset(ctx, presetId) {
+  if (typeof ctx.agentPresets?.readDocument !== 'function' || typeof presetId !== 'string') return new Set()
+  const document = await ctx.agentPresets.readDocument(presetId)
+  return excludedSkillsInPresetDocument(typeof document === 'string' ? document : document?.content)
+}
+
 const stepFilterMark = Symbol.for('dsh-capability-manager.step-filter')
 
 function methodOwner(value, name) {
@@ -174,10 +225,36 @@ function initialSkillCatalog(lines) {
   ].join('\n')
 }
 
+// RC1 includes Web tools in the preset layer but exposes them only to ready Agents.
+// Read the layer's own inclusions without changing any live Agent's registry.
+export const agentToolNames = ['web_fetch', 'web_search', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update']
+
+function routeTools(api, scope) {
+  const layers = api.layers
+  if (!layers?.chainLayers) return []
+  const chain = layers.chainLayers(scope)
+  return [layers.global, ...chain].flatMap(layer =>
+    [...layer.includes.values()].flatMap(source => source.getAll().filter(tool =>
+      agentToolNames.includes(tool.name) && (layer === layers.peek(scope) || chain.every(item => item.admits(tool.name))))))
+}
+
 export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, presetId) {
   const api = ctx.tools
   const legacy = typeof api.definitions === 'function'
   const defaults = readDefinitions(api, scope)
+  if (!legacy) {
+    const web = ctx.get?.('web')
+    for (const tool of routeTools(api, scope)) {
+      if (defaults.some(item => item.name === tool.name)) continue
+      try {
+        const ready = tool.name.startsWith('team_task_') ? ctx.get?.('agentTeams')?.defaultEnabled
+          : tool.name === 'web_fetch' ? web?.fetchReady(model?.provider) : web?.searchReady(model?.provider)
+        if (await ready) defaults.push(tool)
+      } catch (error) {
+        ctx.logger.warn(`Cannot check ${tool.name} readiness: ${String(error)}`)
+      }
+    }
+  }
   const registrations = api.view?.(scope)?.registrations
   const windowsGate = hasWindowsGate(api, defaults)
   const conditionalNames = new Set()
@@ -237,17 +314,24 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, pre
     .find(tool => tool.name === 'run_code') : undefined
   const supportsSkills = defaults.some(isSkillLoader)
   const skills = await ctx.skills.list({ scope, cwd })
+  const excludedSkillNames = await excludedSkillsForPreset(ctx, presetId)
   const projectNames = new Set(skills.filter(isWorkspaceSkill).map(skill => skill.name))
   const overridden = projectNames.size
     ? (await ctx.skills.list({ scope })).filter(skill => !isWorkspaceSkill(skill) && projectNames.has(skill.name))
     : []
-  return { overridden, onDemandNames, legacy, defaults, requestableNames, editableNames, conditionalNames, windowsReasons, ptc, ptcSection, runCode, skills, supportsSkills, scope, model }
+  return { overridden, onDemandNames, legacy, defaults, requestableNames, editableNames, conditionalNames, windowsReasons, ptc, ptcSection, runCode, skills, excludedSkillNames, supportsSkills, scope, model }
 }
 
 export async function preview(ctx, facts, policy, _globalDefinitions, declarations, sources) {
-  const { legacy, defaults, requestableNames = new Set(defaults.map(tool => tool.name)), editableNames = requestableNames, conditionalNames, ptcSection, ptc, runCode, skills, supportsSkills, scope, model } = facts
+  const { legacy, defaults, requestableNames = new Set(defaults.map(tool => tool.name)), editableNames = requestableNames, conditionalNames, ptcSection, ptc, runCode, skills, excludedSkillNames = new Set(), supportsSkills, scope, model } = facts
   const managerHidden = facts.toolManagerPolicy?.hiddenNames ?? new Set()
   const nativeNames = new Set([...requestableNames].filter(name => !managerHidden.has(name)))
+  // 0.2.19 probes only view/definitions/schemas. On RC1 its execution guard
+  // still applies, but its declaration mask is never installed.
+  const unmaskedWindows = !legacy && sources?.get('windows_desktop')?.version === '0.2.19'
+  if (unmaskedWindows) {
+    for (const { name } of defaults) if (isWindowsTool(name) && !managerHidden.has(name)) nativeNames.add(name)
+  }
   const effectiveConditionalNames = new Set([...(conditionalNames ?? []), ...(facts.toolManagerPolicy?.conditionalNames ?? [])])
   const definitions = defaults
   const defaultByName = new Map(definitions.map(tool => [tool.name, tool]))
@@ -281,9 +365,10 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
       sourceEvidence: sourceInfo.evidence, loaded: inPreset, requestable,
       requestState: conditional ? 'conditional' : requestable ? 'included' : 'excluded',
       available, conditional, defaultEnabled: inPreset && nativeNames.has(tool.name) && !conditional, enabled: selected.has(tool.name), fixed: available && fixed(tool.name),
-      onDemand: !conditional && (managed?.onDemand ?? facts.onDemandNames?.has(tool.name)),
+      onDemand: !conditional && !(unmaskedWindows && isWindowsTool(tool.name)) && (managed?.onDemand ?? facts.onDemandNames?.has(tool.name)),
       reason: conditional ? (facts.toolManagerPolicy?.conditionalNames?.has(tool.name)
         ? '无法确认工具管理插件的策略' : '需要实时会话条件才能判断')
+        : unmaskedWindows && isWindowsTool(tool.name) ? 'Windows MCP 0.2.19 在 RC1 中声明此工具，执行仍受授权限制'
         : managed?.reason ?? facts.windowsReasons?.get(tool.name) ?? (available ? undefined : inPreset
         ? '受 DSH 门控或延迟暴露影响，无法保证开关与请求声明一致'
         : '当前预设无法单独挂载此工具'),
@@ -313,7 +398,14 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
   let sdkText
   for (const section of assembly.sections) {
     const text = textOf(section, assembly.variables)
-    if (section.name === 'tools:sdk') sdkText = text
+    if (section.name === 'tools:sdk') {
+      const root = !legacy && ctx.tools.selectRoot(scope)
+      // RC1 pins bindings by step identity, independently of step.declares().
+      // Render with a private receiver so concurrent drafts cannot affect execution.
+      sdkText = root?.renderSdk ? root.renderSdk.call(Object.create(root, {
+        bindings: { value: () => exposed.filter(tool => tool !== transport) },
+      }), step) : text
+    }
     else systemParts.push({ kind: section.name.startsWith('tool') ? 'tool-prompt' : 'base-system', text })
   }
   const contexts = assembly.contexts.filter(section => !excludedRuntimeSection(section.name))
@@ -330,9 +422,11 @@ export async function preview(ctx, facts, policy, _globalDefinitions, declaratio
     const shadowed = index >= skills.length
     const workspace = isWorkspaceSkill(skill)
     const modelInvocable = skill.invocation?.modelInvocable !== false
-    const available = modelInvocable && skillInRequest
+    const presetExcluded = excludedSkillNames.has(skill.name)
+    const available = modelInvocable && skillInRequest && !presetExcluded
     const reason = available ? undefined : !modelInvocable
       ? (skill.invocation?.userInvocable ? '此技能仅支持手动调用' : '此技能不支持模型调用')
+      : presetExcluded ? '当前预设已排除该技能'
       : supportsSkills ? '当前首请求不包含 skill 能力' : '当前预设不支持模型侧技能调用'
     const line = available ? skillLine(skill) : ''
     return {

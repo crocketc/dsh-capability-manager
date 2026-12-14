@@ -412,7 +412,8 @@ export async function resolveToolSources(ctx, scope, definitions, { entries, ind
       ?.replace(/^git\+/, '').replace(/\.git$/, '') === 'https://github.com/deepseek-ai/deepseek-harness'
     const group = bundle?.availability === 'installation' || (official && identity.name.startsWith('@deepseek-ai/dsh-'))
       ? 'builtin' : 'plugin'
-    result.set(name, { group, provider: identity.name, evidence })
+    result.set(name, { group, provider: identity.name, evidence,
+      ...(identity.name === 'dsh-windows-mcp' ? { version: identity.version } : {}) })
   }))
   if (ptc) result.set('run_code', { group: 'builtin', provider: '@deepseek-ai/dsh-tool-executor-ptc', evidence: 'executor-transport' })
   return result
