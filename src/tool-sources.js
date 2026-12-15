@@ -11,7 +11,7 @@ const excludedDirectories = new Set(['.git', '.github', 'coverage', 'docs', 'exa
 const maxFiles = 1200
 const maxFileBytes = 1024 * 1024
 const maxTotalBytes = 16 * 1024 * 1024
-const indexVersion = 6
+const indexVersion = 7
 const unknown = { group: 'unknown', provider: '来源未知', evidence: 'unknown' }
 const rc5BuiltinPackages = new Map([
   ['pwsh', '@deepseek-ai/dsh-tool-pwsh'],
@@ -103,7 +103,7 @@ function matchingBrace(tokens, start) {
   return -1
 }
 
-function staticToolName(tokens, open, constants) {
+function staticToolName(tokens, open, constants, { requireParameters = true } = {}) {
   const close = matchingBrace(tokens, open)
   if (close < 0) return undefined
   let depth = 1
@@ -132,14 +132,34 @@ function staticToolName(tokens, open, constants) {
       }
     }
   }
-  return hasParameters && names.length === 1 ? names[0] : undefined
+  return hasParameters === requireParameters && names.length === 1 ? names[0] : undefined
 }
 
-function staticToolNames(source) {
+/** Extract the registry tool name from a 'new Registry(...)' constructor argument span. */
+function staticRegistryName(tokens, open, constants) {
+  // Skip the constructor identifier and its opening parenthesis, then scan the
+  // argument list for the first object literal that carries a tool name.
+  let depth = 0
+  for (let index = open; index < tokens.length; index++) {
+    const token = tokens[index]
+    if (token.kind !== 'punctuation') continue
+    if (token.value === '(') depth++
+    else if (token.value === ')') {
+      if (--depth === 0) return undefined
+    } else if (token.value === '{' && depth >= 1) {
+      const name = staticToolName(tokens, index, constants, { requireParameters: false })
+      if (name) return name
+    }
+  }
+  return undefined
+}
+
+export function staticToolNames(source) {
   const tokens = tokensOf(source)
   if (!tokens) return undefined
   const names = new Set()
   const aliases = new Map()
+  const registryAliases = new Map()
   const blocks = []
   const blockStack = [-1]
   for (const [index, token] of tokens.entries()) {
@@ -172,6 +192,17 @@ function staticToolNames(source) {
     const name = tokens[index].value === 'const' && tokens[initializer]?.value === '{'
       ? staticToolName(tokens, initializer, constants) : undefined
     aliases.set(alias, name && !aliases.has(alias) ? { name, index } : undefined)
+    if (tokens[index + 3]?.value === 'new' && tokens[index + 4]?.kind === 'identifier'
+      && tokens[index + 5]?.value === '(') {
+      // A registry constructed with a tool name in this package will expose
+      // that tool through its own include/register pipeline, so treat the
+      // constructor name as a package declaration. Registry-shaped classes
+      // keep the inference from matching unrelated name-carrying literals.
+      const registryName = /^[A-Za-z_$][\w$]*Registry$/.test(tokens[index + 4].value)
+        ? staticRegistryName(tokens, index + 5, constants) : undefined
+      if (registryName) names.add(registryName)
+      registryAliases.set(alias, registryName && !registryAliases.has(alias) ? { name: registryName, index } : undefined)
+    }
   }
 
   for (let index = 0; index < tokens.length - 3; index++) {
@@ -194,6 +225,26 @@ function staticToolNames(source) {
       const declaration = aliases.get(key)
       if (declaration && declaration.index < index) names.add(declaration.name)
       break
+    }
+  }
+
+  for (let index = 0; index < tokens.length - 4; index++) {
+    if (tokens[index].value !== 'tools' || tokens[index + 1].value !== '.'
+      || tokens[index + 2].value !== 'include' || tokens[index + 3].value !== '(') continue
+    const argument = tokens[index + 4]
+    if (argument?.kind === 'identifier' && tokens[index + 5]?.value === ')') {
+      for (let block = blocks[index]; block !== undefined; block = blocks[block]) {
+        const key = `${block}:${argument.value}`
+        if (!registryAliases.has(key)) continue
+        const declaration = registryAliases.get(key)
+        if (declaration && declaration.index < index) names.add(declaration.name)
+        break
+      }
+      continue
+    }
+    if (argument?.value === 'new') {
+      const name = staticRegistryName(tokens, index + 6, constants)
+      if (name) names.add(name)
     }
   }
   return names

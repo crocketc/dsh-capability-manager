@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { dirname, isAbsolute, posix } from 'node:path'
 import { estimateTextTokens, measureInitialRequest } from './measurement.js'
 import { reservedTools, skillEnabled, toolEnabled } from './policy.js'
@@ -238,6 +239,56 @@ function routeTools(api, scope) {
       agentToolNames.includes(tool.name) && (layer === layers.peek(scope) || chain.every(item => item.admits(tool.name))))))
 }
 
+const probeCache = new Map()
+
+/**
+ * rc.2 registers tools like the graduated CUA executor on each real Agent after
+ * `agent/created`. Lease scopes never observe those registrations, so probe one
+ * transient Agent with the same composition and return the extra definitions.
+ */
+async function probeAgentDefaults(ctx, api, defaults, presetId, cwd, model) {
+  if (typeof ctx.agents?.create !== 'function' || !presetId) return []
+  const signature = [presetId, cwd, model?.provider, model?.model,
+    defaults.map(tool => tool.name).join('\u0000')].join('\u0000')
+  const cached = probeCache.get(presetId)
+  if (cached?.signature === signature) return cached.extras
+  const extras = []
+  try {
+    const handle = await ctx.agents.create({
+      sessionId: `dcm-preview-${randomUUID()}`,
+      meta: { cwd, agentPreset: presetId },
+      ...(model?.provider ? { agentOptions: { provider: model.provider, model: model.model } } : {}),
+      setup: async scope => { await ctx.agentPresets.mount(scope, presetId) },
+    })
+    try {
+      const known = new Set(defaults.map(tool => tool.name))
+      const web = ctx.get?.('web')
+      for (const tool of [...readDefinitions(api, handle.agent), ...routeTools(api, handle.agent)]) {
+        if (known.has(tool.name) || extras.some(row => row.name === tool.name)) continue
+        if (agentToolNames.includes(tool.name)) {
+          // Route tools stay subject to the provider readiness gate, exactly
+          // like the lease-side routeTools handling.
+          try {
+            const ready = tool.name.startsWith('team_task_') ? ctx.get?.('agentTeams')?.defaultEnabled
+              : tool.name === 'web_fetch' ? web?.fetchReady(model?.provider) : web?.searchReady(model?.provider)
+            if (!await ready) continue
+          } catch (error) {
+            ctx.logger.warn(`Cannot check ${tool.name} readiness: ${String(error)}`)
+            continue
+          }
+        }
+        extras.push(tool)
+      }
+    } finally {
+      await handle.dispose().catch(() => {})
+    }
+  } catch (error) {
+    ctx.logger.warn(`Preview probe for ${presetId} failed: ${String(error)}`)
+  }
+  probeCache.set(presetId, { signature, extras })
+  return extras
+}
+
 export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, presetId) {
   const api = ctx.tools
   const legacy = typeof api.definitions === 'function'
@@ -255,6 +306,9 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, pre
       }
     }
   }
+  const extras = await probeAgentDefaults(ctx, api, defaults, presetId, cwd, model)
+  defaults.push(...extras)
+  const dynamicNames = new Set(extras.map(tool => tool.name))
   const registrations = api.view?.(scope)?.registrations
   const windowsGate = hasWindowsGate(api, defaults)
   const conditionalNames = new Set()
@@ -288,7 +342,8 @@ export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, pre
       } else conditionalNames.add(tool.name)
     }
   }
-  const editableNames = new Set(defaults.filter(tool => canManageTool(tool, registrations?.get(tool.name), windowsGate)).map(tool => tool.name))
+  const editableNames = new Set(defaults.filter(tool => !dynamicNames.has(tool.name)
+    && canManageTool(tool, registrations?.get(tool.name), windowsGate)).map(tool => tool.name))
   const windowsReasons = new Map()
   const onDemandNames = new Set()
   const requestableNames = new Set(defaults.filter(tool => {

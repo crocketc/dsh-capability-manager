@@ -20,6 +20,8 @@ jobs:
           cache-dependency-path: |
             integration/dsh-rc5/package-lock.json
             integration/dsh-rc5-presets/package-lock.json
+            integration/dsh-0.3.0-rc1-presets/package-lock.json
+            integration/dsh-0.3.0-rc2-presets/package-lock.json
       - name: Run unit tests
         run: npm test
       - name: Install DSH rc.5 integration dependencies
@@ -61,5 +63,30 @@ jobs:
           foreach ($mode in 'off', 'direct') {
             $env:DCM_WINDOWS_MCP_MODE = $mode
             npm run --prefix integration/dsh-0.3.0-rc1-presets verify
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Install DSH 0.3.0-rc.2 fixture
+        run: npm ci --prefix integration/dsh-0.3.0-rc2-presets
+      - name: Verify DSH 0.3.0-rc.2 request composition
+        run: npm run --prefix integration/dsh-0.3.0-rc2-presets verify
+      - name: Verify provider readiness and team defaults on DSH 0.3.0-rc.2
+        run: |
+          $env:DCM_FETCH_OFF = '1'
+          $env:DCM_TEAM_OFF = '1'
+          npm run --prefix integration/dsh-0.3.0-rc2-presets verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify Windows MCP 0.2.19 on DSH 0.3.0-rc.2
+        run: |
+          $env:DCM_WINDOWS_LEGACY = '1'
+          foreach ($mode in 'off', 'lazy', 'direct') {
+            $env:DCM_WINDOWS_MCP_MODE = $mode
+            npm run --prefix integration/dsh-0.3.0-rc2-presets verify
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Verify Windows MCP 0.2.22 on DSH 0.3.0-rc.2
+        run: |
+          foreach ($mode in 'off', 'direct') {
+            $env:DCM_WINDOWS_MCP_MODE = $mode
+            npm run --prefix integration/dsh-0.3.0-rc2-presets verify
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
