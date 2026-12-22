@@ -15,6 +15,7 @@ const toolManagerPackage = {
     }
   ` },
 }
+const toolManagerCompatPackage = { ...toolManagerPackage, version: '1.7.0' }
 const activeToolManager = [{ moduleName: 'dsh-tool-manager', enabled: true, fiberPhase: 'active' }]
 const installedToolManager = [{ name: 'dsh-tool-manager', availability: 'profile', installed: true }]
 
@@ -141,6 +142,17 @@ async function runtime(t, options = {}) {
         return { sections, contexts: [], variables: {}, tools }
       },
     },
+  }
+  if (options.compatTools) {
+    // Mirror dsh-tool-manager@1.7.0 registry-compat: the DSH 0.3 service keeps
+    // getAll()/selectRoot() while gaining 0.2.x projections whose selectExecutor
+    // reports a renderSdk function and only the ptc-only section.
+    ctx.tools.definitions = scope => ctx.tools.getAll(scope)
+    ctx.tools.selectExecutor = () => ({
+      renderSdk: definitions => '',
+      describe: () => ({ schemas: [{ name: 'run_code', description: 'Execute code', parameters: { type: 'object' } }] }),
+      sections: [{ name: 'tools:ptc-only', text: 'PTC only guidance' }],
+    })
   }
   await apply(ctx)
   const post = body => route(new Request('http://localhost/api/dsh-capability-manager', {
@@ -624,6 +636,28 @@ test('PTC SDK includes tool_find for MCP on-demand mode as a tool-manager plugin
     'tool_find keeps tool-manager plugin attribution in the SDK token breakdown')
 })
 
+test('a dsh-tool-manager 1.7.0 compat host keeps the PTC SDK budget on the registry path', async t => {
+  const { post } = await runtime(t, {
+    packages: [toolManagerCompatPackage],
+    plugins: activeToolManager, bundles: installedToolManager,
+    toolManagerConfig: { presets: { ptc: { disabled: [], groups: [{ name: 'helpers', patterns: ['helper_*'] }] } } },
+    presetTools: { ptc: [
+      { name: 'tool_list', description: 'Open a tool group', parameters: {} },
+      { name: 'tool_find', description: 'Find a tool group', parameters: {} },
+      { name: 'helper_read', description: 'Read helper data', parameters: {} },
+    ] },
+    compatTools: true,
+  })
+
+  const state = await (await post({ action: 'state', presetId: 'ptc' })).json()
+  const byName = new Map(state.tools.map(tool => [tool.name, tool]))
+  assert.equal(byName.get('tool_list').requestState, 'included',
+    '1.7.0 is a verified manager version, so its tools stay managed instead of conditional')
+  assert.deepEqual(state.budget.categoryCounts, { tool: 2, mcp: 1, skill: 0, runCode: 1 })
+  assert.ok(state.budget.breakdown.find(row => row.key === 'ptc-plugin-tools')?.tokens > 0,
+    'compat definitions()/selectExecutor() must not reroute the preview into the executor path')
+})
+
 test('the MCP catalog revision and rows refresh after DSH registry changes', async t => {
   const { post, addMcpSchema, removeMcpSchema } = await runtime(t)
   const beforeRevision = await (await post({ action: 'catalog-revision' })).json()
@@ -918,4 +952,20 @@ test('an unreadable active tool-manager policy leaves its potentially affected n
   assert.deepEqual([byName.get('todo_write').requestState, byName.get('tool_list').requestState, byName.get('tool_find').requestState],
     ['conditional', 'conditional', 'conditional'])
   assert.equal(state.budget.count, 0, 'uncertain declarations are not counted as a definite request budget')
+})
+
+test('readDefinitions prefers the registry surface over tool-manager compat projections', async t => {
+  const { readDefinitions } = await import('../src/host.js')
+  const native = { getAll: scope => scope.list, selectRoot: () => ({}) }
+  // A dsh-tool-manager 1.7.0 host installs 0.2.x projections beside the new surface.
+  const compat = {
+    getAll: native.getAll, selectRoot: native.selectRoot,
+    definitions: scope => scope.list.concat([{ name: 'stale_projection' }]),
+    selectExecutor: () => undefined,
+  }
+  const scope = { list: [{ name: 'run_code' }] }
+  assert.deepEqual(readDefinitions(compat, scope), scope.list)
+  // A true 0.2.x host only exposes definitions().
+  const legacy = { definitions: scope => scope.list, selectExecutor: () => undefined }
+  assert.deepEqual(readDefinitions(legacy, scope), scope.list)
 })

@@ -49,7 +49,12 @@ export function isSkillLoader(tool) {
 }
 
 export function readDefinitions(api, scope) {
-  if (typeof api.definitions === 'function') return [...api.definitions(scope)]
+  // DSH 0.3 hosts expose getAll()/selectRoot(); dsh-tool-manager >= 1.7.0 also
+  // installs compatibility definitions()/selectExecutor() on that new service
+  // for its own 0.2.x projections. Their presence therefore no longer implies
+  // a legacy host, so the new-surface pair wins whenever both exist.
+  const native = typeof api.getAll === 'function' && typeof api.selectRoot === 'function'
+  if (!native && typeof api.definitions === 'function') return [...api.definitions(scope)]
   const root = api.selectRoot(scope)
   return typeof root.bindings === 'function'
     ? [...root.bindings(scope), ...api.getAll(scope)]
@@ -291,7 +296,12 @@ async function probeAgentDefaults(ctx, api, defaults, presetId, cwd, model) {
 
 export async function inspectPreset(ctx, scope, cwd, model, windowsSettings, presetId) {
   const api = ctx.tools
+  // Mirror readDefinitions(): dsh-tool-manager >= 1.7.0 installs 0.2.x
+  // compatibility methods (definitions/selectExecutor) onto the DSH 0.3
+  // service, so detecting them alone would misroute the preview into the
+  // executor path and drop every PTC SDK section from the budget.
   const legacy = typeof api.definitions === 'function'
+    && !(typeof api.getAll === 'function' && typeof api.selectRoot === 'function')
   const defaults = readDefinitions(api, scope)
   if (!legacy) {
     const web = ctx.get?.('web')

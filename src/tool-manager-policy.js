@@ -4,7 +4,10 @@ import { join, resolve } from 'node:path'
 import { activeModuleEntries } from './active-modules.js'
 
 const MANAGER_PACKAGE = 'dsh-tool-manager'
-const VERIFIED_MANAGER_VERSION = '1.6.0'
+// 1.7.0 only retargeted the plugin to DSH 0.3.0-rc.1 registries; its
+// normalizeSettings / normalizePresetPolicy / initial filtering match 1.6.0
+// (policy.js differs by a single export keyword), so both count as verified.
+const VERIFIED_MANAGER_VERSIONS = new Set(['1.6.0', '1.7.0'])
 
 export async function activeManager(ctx, scope, entries) {
   const packageService = ctx.get ? ctx.get('pluginPackages') : ctx.pluginPackages
@@ -124,7 +127,7 @@ export async function resolveToolManagerPolicy(ctx, scope, presetId, definitions
   try { identity = inventory ? inventory.manager : await activeManager(ctx, scope) } catch {}
 
   if (identity === undefined) return { status: 'absent', hiddenNames: new Set() }
-  if (identity === null || identity.version !== VERIFIED_MANAGER_VERSION) {
+  if (identity === null || !VERIFIED_MANAGER_VERSIONS.has(identity.version)) {
     return {
       status: 'conditional', hiddenNames: new Set(), conditionalNames: new Set(names),
       provider: identity?.name === MANAGER_PACKAGE ? identity.name : undefined,
